@@ -229,7 +229,6 @@ data/
 # Project / IDE / generated
 docs/
 .cursor/
-.claude/
 .entire/
 
 
