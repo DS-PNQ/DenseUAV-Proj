@@ -12,7 +12,7 @@ Mọi thí nghiệm chạy trên Kaggle (2 GPU Tesla T4). Các notebook có hậ
 | `denseuav/round2/scripts/` | Kiểm tra ví dụ tính tay và vẽ hình | 5, 8 |
 | `feature1/notebooks/` | `tier11`, `tier12`: tái lập bài Feature 1 trên Inria và AIRS; `inria_segmentation_train`: huấn luyện mạng phân đoạn (`seg.pt`); `airs_wplus`, `inria_wplus`, `airs_vote`: phương pháp $W^+$ (kèm bản `_run`) | 7, 9 |
 | `feature1/lean/` | `Feature1.lean` (44 định lý về bài báo), `Feature1Plus.lean` (43 định lý của $W^+$), `Feature1PlusModel.lean` (20 định lý cho mô hình toán của $W^+$); Lean 4.36.0 + Mathlib v4.36.0 | 6, 9, 14 |
-| `extensions/` | `build_notebooks.py` sinh các notebook trong `extensions/notebooks/`; `dry_run_fake.py`, `dry_run_visloc.py` kiểm tra mã trên dữ liệu giả; `gate_extra.py` tính thêm các số đuôi sai số từ `per_frame.csv` của `gate_visloc` | 8, 10, 12, 13 |
+| `extensions/` | `build_notebooks.py` sinh các notebook trong `extensions/notebooks/`; `dry_run_fake.py`, `dry_run_visloc.py` kiểm tra mã trên dữ liệu giả; `gate_extra.py` tính thêm các số đuôi sai số từ `per_frame.csv` của `gate_visloc`; `primary1_dino.py` tính kết quả chính 1 của `gate_dino_visloc` (DINOv2 so với ViT-B) từ `per_frame.csv` của hai lần chạy | 8, 10, 12, 13 |
 | `extensions/notebooks/` | `f1_paper_denseuav`, `wplus_denseuav`, `mask_wplus_denseuav` (trên patch token / mặt nạ DenseUAV), `wplus_visloc` (ảnh bay thật UAV-VisLoc), `gate_visloc` (cổng tin cậy: khi nào tin $W^+$, khi nào giữ vị trí thô), `dino_visloc` (lần thử: patch token DINOv2 so với ViT-B trên UAV-VisLoc), `gate_dino_visloc` ($W^+$ và cổng tin cậy trên DINOv2, mọi ảnh) | 8, 10, 12, 13 |
 
 ## Dữ liệu đầu vào trên Kaggle
