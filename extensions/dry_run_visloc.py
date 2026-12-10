@@ -3,7 +3,7 @@
 # at a known pose with K_CAM = K_TRUE (not the nominal K0) and image-up bearing = Phi1, flat terrain GROUND m above sea.
 # The ViT becomes a fixed random patch projection and the terrain service the flat ground. Checks that the label-free
 # K_CAM, the positions and the heading convention come back. Usage: dry_run_visloc.py notebook.ipynb workdir
-import json, math, os, sys
+import json, math, os, re, sys
 import numpy as np
 import cv2
 from PIL import Image, TiffImagePlugin, TiffTags
@@ -69,19 +69,52 @@ def tokens(x):
     p = F.unfold(x.float() / 255, 16, stride=16).transpose(1, 2)  # (bs, 196, 768)
     return (p @ _P.to(x.device)).half()
 '''
-assert sum('CKPT = sorted(glob' in s for s in code) == 1 and sum('elevation-tiles-prod' in s for s in code) == 1
+assert sum('CKPT = sorted(glob' in s for s in code) <= 1 and sum('elevation-tiles-prod' in s for s in code) == 1  # no ViT-B: gate_dino_visloc
 code = [STUB_VIT if 'CKPT = sorted(glob' in s else
         f'dem = lambda lat, lon: np.full(len(np.asarray(lat)), {GROUND})\n' if 'elevation-tiles-prod' in s else s for s in code]
+STUB_DINO = '''
+_P2 = torch.randn(3 * 16 * 16, D_FAKE, generator=torch.Generator().manual_seed(2))
+
+
+def tokens_dino(x):
+    """second fake density: another fixed random patch projection"""
+    return (F.unfold(x.float() / 255, 16, stride=16).transpose(1, 2) @ _P2.to(x.device)).half()
+
+
+TOKENS = {'ViT-B DenseUAV': tokens, 'DINOv2-B/14 reg': tokens_dino}
+'''
+# dino_visloc.ipynb: stub DINOv2, and the fixed K_CAM of the real flights becomes the fake camera's
+code = [STUB_VIT if 'tokens = tokens_dino' in s else  # gate_dino_visloc.ipynb: DINOv2 is the only density
+        STUB_DINO if 'timm.create_model(DINO' in s else
+        re.sub(r"K_RUN = \{[^}]*\}", f"K_RUN = {{'01': {K_TRUE}, '02': {K_TRUE}}}", s) for s in code]
 os.environ.update(WORK=work, INPUT=work, MPLBACKEND='Agg')
 g = {'display': print, '__name__': '__main__'}
 for i, s in enumerate(code):
     print(f'===== code cell {i}', flush=True)
     exec(compile(s, f'cell{i}', 'exec'), g)
 
-R, HD = g['R'], g['HD']
+R = g['R']
 assert (R.K_CAM == K_TRUE).all(), R.groupby('flight').K_CAM.first()
 for k in ('vote_dense', 'dense'):
-    assert (R.groupby('flight')[f'err {k}'].apply(lambda e: (e <= 25).mean()) >= 0.9).all(), k
-assert (HD['psi - Phi1 mean'].abs() < 10).all() and (HD['psi - Phi1 circ std'] < 10).all(), HD
-print(f'dry run OK: K_CAM {K_TRUE} found on both flights; vote + dense median error {R["err vote_dense"].median():.1f} m; '
-      f'heading - Phi1 {HD["psi - Phi1 mean"].round(1).to_dict()} deg')
+    if f'err {k}' in R:  # gate_visloc.ipynb has no `dense`
+        assert (R.groupby('flight')[f'err {k}'].apply(lambda e: (e <= 25).mean()) >= 0.9).all(), k
+if 'HD' in g:  # wplus_visloc.ipynb: the heading table
+    HD = g['HD']
+    assert (HD['psi - Phi1 mean'].abs() < 10).all() and (HD['psi - Phi1 circ std'] < 10).all(), HD
+    print(f'heading - Phi1 {HD["psi - Phi1 mean"].round(1).to_dict()} deg')
+if 'CERT' in g:  # gate_visloc.ipynb: every fake frame is textured, W+ beats the 0.2 V prior, the proposition holds
+    C, GT = g['CERT']['d_0 25 m'], g['GATES']
+    assert (g['CERT'].loc['of which wrong by more than d_0 (proposition says 0)'] == 0).all(), g['CERT']
+    assert GT.loc['always W+', 'right choice %'] >= 90 and GT.loc['oracle (labels; upper bound)', 'right choice %'] == 100, GT
+    print(f"gate: margin > own eps on {C['margin > own eps']} of {C['answered frames']} frames, certificate gate open on "
+          f"{C['certificate gate open (eps_max)']}")
+if 'TESTS' in g:  # gate_dino_visloc.ipynb: with the gate notebook's dry run in the same workdir the stubs are equal
+    T = g['TESTS']
+    print(T.round(3).to_string())
+    if g['VIT_RUN']:
+        row = T.loc['DINOv2 vs ViT-B, vote + dense <= 25 m, every frame']
+        assert row.lost == row.gained == 0 and row.new == row.ref, row
+if 'PAIR' in g:  # dino_visloc.ipynb: both densities on the same frames
+    assert R.groupby('density').size().nunique() == 1 and len(g['PAIR']) == 4, g['PAIR']
+    print(g['SUM'].loc[['<= 25 m %', 'median err (m)', 'median eps', 'median Delta_hat 25 m']].round(3).to_string())
+print(f'dry run OK: K_CAM {K_TRUE} found on both flights; vote + dense median error {R["err vote_dense"].median():.1f} m')

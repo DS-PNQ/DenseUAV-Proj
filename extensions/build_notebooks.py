@@ -1,6 +1,7 @@
 # Builds wplus_denseuav.ipynb (Feature 1 W+ on DenseUAV), f1_paper_denseuav.ipynb (Feature 1 as in the paper), both on
 # ViT-B patch tokens, mask_wplus_denseuav.ipynb (Feature 1 and W+ on building masks of the Inria network, as on
-# AIRS / Inria) and wplus_visloc.ipynb (Feature 1 and W+ on the real UAV flights of UAV-VisLoc, ViT-B tokens) from
+# AIRS / Inria) and wplus_visloc.ipynb (Feature 1 and W+ on the real UAV flights of UAV-VisLoc, ViT-B tokens), its
+# known-heading variant wplus_visloc_known.ipynb and gate_visloc.ipynb (a label-free gate: W+ or the prior position) from
 # shared cells. Usage: build_notebooks.py [out_dir]
 import json, os, sys
 
@@ -1981,6 +1982,780 @@ print(sorted(os.listdir(OUT)))
 ]
 
 
+# ------------------------------------------------------------------ UAV-VisLoc: a label-free gate, W+ or the prior
+GATE_CORE = r'''
+def sim_dist(s):
+    """RMS distance between unit token vectors with mean cosine s: sqrt(2 - 2 s), a metric on a fixed token set."""
+    return math.sqrt(max(0.0, 2.0 - 2.0 * float(s)))
+
+
+def map_tokens(od, tiles, ppos, C, psi, sp_g):
+    """The unit satellite tokens that drone tokens at ground offsets od (m, 2) would see from pose (C (2,), psi), read
+    bilinearly in the tile nearest C as in dense_scores, and the mask of those inside that tile: ((m, d), (m,))."""
+    t = int(torch.cdist(C[None], ppos).argmin())
+    uv = (C + rot(od, torch.tensor(psi, device=C.device)) - ppos[t]) / sp_g + G / 2
+    ok = ((uv > 0.5) & (uv < G - 0.5)).all(-1)
+    f = F.grid_sample(tiles[t][None], (uv * 2 / G - 1)[None, :, None], align_corners=False)[0, :, :, 0].T
+    return F.normalize(f, dim=1), ok
+
+
+PSI_EPS = 128  # headings tried at the true position for eps (2.8 degree steps)
+
+
+def search_grid(prior, search, sp_g):
+    """Poses of `dense`: positions on the 1-token lattice within search metres of the prior x PSI_DENSE headings."""
+    r = torch.arange(-search, search + 1e-6, sp_g, device=prior.device)
+    g = torch.cartesian_prod(r, r)
+    g = prior + g[g.norm(dim=1) <= search]
+    psis = torch.arange(PSI_DENSE, device=prior.device) * 2 * math.pi / PSI_DENSE
+    return g.repeat_interleave(PSI_DENSE, 0), psis.repeat(len(g))
+
+
+@torch.no_grad()
+def localize_gate(tq, maps, ppos, sp_q, sp_g, kq, lq, prior, search, d_fars, truth=None, dense=True):
+    """W+ vote and vote + dense for one drone image on a continuous map (as localize_visloc of wplus_visloc.ipynb) and
+    the signals a gate can read in flight, without labels: support n1, n2 of the two best vote clusters, the dense
+    similarity of the answer, s1 = its distance, and for every radius d0 in d_fars: delta_hat_d0 = the smallest distance
+    between the map seen from the answer and the map seen from any pose more than d0 metres away (the grid of `dense`,
+    every heading, its 5 best poses refined like vote + dense so that it approaches the minimum over all poses),
+    margin_d0 = delta_hat_d0 - s1.
+    Distances are RMS distances between unit token vectors, sqrt(2 - 2 cos). truth (2,) metres, analysis only: eps = the
+    distance at the true position, best of PSI_EPS headings."""
+    dr = describe(maps, KR).flatten(0, 1)
+    P = (ppos[:, None] + (LR - G / 2) * sp_g).flatten(0, 1)
+    dq, oq = describe(tq[None], kq)[0], (lq - G / 2) * sp_q
+    sim, s = rot_match(dq, dr)
+    hyps = vote_pose(oq, P, 1 - sim, s, rho=VOTE_RHO * sp_g)
+    out = dict(vote=hyps[0][0], psi_vote=hyps[0][1], support=hyps[0][2], support2=hyps[1][2] if len(hyps) > 1 else 0.0,
+               m=len(lq))
+    if not dense:
+        return out
+    D, od = F.normalize(tq[INNER].float(), dim=1), (CT[INNER] - G / 2) * sp_q
+    tiles = F.normalize(maps.float(), dim=2).transpose(1, 2).reshape(len(maps), -1, G, G)
+    Ch = torch.stack([h[0] for h in hyps])
+    Cp = (Ch[:, None, None] + STEP[None, :, None] * sp_g).expand(-1, -1, len(DPSI), -1).reshape(-1, 2)
+    pp = (torch.tensor([h[1] for h in hyps], device=P.device)[:, None, None] + DPSI).expand(-1, len(STEP), -1).reshape(-1)
+    sc = dense_scores(D, od, tiles, ppos, Cp, pp, sp_g)
+    k = int(sc.argmax())
+    C1, psi1 = Cp[k], float(pp[k])
+    out.update(vote_dense=C1, psi_vote_dense=psi1, score_vote_dense=float(sc[k]), s1=sim_dist(sc[k]))
+    Cg, pg = search_grid(prior, search, sp_g)
+    Dm, ok = map_tokens(od, tiles, ppos, C1, psi1, sp_g)
+    usable = bool(ok.float().mean() >= 0.5)  # else the answer's view is mostly off its tile: no certificate
+    if usable:
+        Dk, ok_od = Dm[ok], od[ok]
+        sg, dist = dense_scores(Dk, ok_od, tiles, ppos, Cg, pg, sp_g), (Cg - C1).norm(dim=1)
+    for d0 in d_fars:
+        dh = 0.0
+        if usable and (dist > d0).any():
+            far = dist > d0
+            sf, Cf, pf = sg[far], Cg[far], pg[far]
+            top = sf.topk(min(N_TOP, len(sf))).indices
+            Cr = (Cf[top][:, None, None] + STEP[None, :, None] * sp_g).expand(-1, -1, len(DPSI), -1).reshape(-1, 2)
+            pr = (pf[top][:, None, None] + DPSI).expand(-1, len(STEP), -1).reshape(-1)
+            keep = (Cr - C1).norm(dim=1) > d0
+            sr = dense_scores(Dk, ok_od, tiles, ppos, Cr[keep], pr[keep], sp_g) if keep.any() else sf[:0]
+            dh = sim_dist(torch.cat([sf, sr]).max())
+        out[f'delta_hat_{d0:g}'], out[f'margin_{d0:g}'] = dh, dh - out['s1']
+    if truth is not None:  # label: analysis and calibration on other flights only, never read by a gate on this flight
+        psis = torch.arange(PSI_EPS, device=P.device) * 2 * math.pi / PSI_EPS
+        out['eps'] = sim_dist(dense_scores(D, od, tiles, ppos, truth.expand(PSI_EPS, 2), psis, sp_g).max())
+    return out
+
+
+def gate_world(seed=0, flat_x=200.0):
+    """synthetic_world with every point west of flat_x metres featureless (one token vector plus 2 % of the texture),
+    like water or a bare field: there the map looks the same from every pose."""
+    g = torch.Generator().manual_seed(seed)
+    tex = F.avg_pool2d(torch.randn(1, 32, 400, 400, generator=g), 15, 1, 7)
+    const = tex.std() * torch.randn(1, 32, 1, 1, generator=g)
+    world = torch.where((torch.arange(400.0) < flat_x).view(1, 1, 1, -1), const + 0.02 * tex, tex).to(DEV)
+    grid = torch.arange(140.0, 261.0, 20.0)
+    ppos = torch.cartesian_prod(grid, grid).to(DEV)
+
+    def view(C, psi, sp):
+        u = (C + rot((CT - G / 2) * sp, torch.tensor(psi, device=DEV))) / world.shape[-1] * 2 - 1
+        return F.grid_sample(world, u[None, :, None], align_corners=False)[0, :, :, 0].T
+
+    sp_g = 82.5 / G
+    return ppos, torch.stack([view(p, 0.0, sp_g) for p in ppos]), view, sp_g
+
+
+def selfcheck_gate(n=16, d_far=10.0):
+    """Textured places (east) and featureless ones (west). The answer must be right on texture; the certificate with
+    eps_max = the 90 % quantile of eps on texture must open there and stay shut on the featureless places; and no
+    frame may break the proposition: margin > eps (its own eps) but the answer more than d_far away."""
+    ppos, maps, view, sp_g = gate_world()
+    sp_q = 80 / G
+    kq, lq = query_kernels(R_TOK * sp_g / sp_q)
+    rng, rows = np.random.default_rng(2), []
+    for kind, xs in (('texture', (220.0, 240.0)), ('flat', (160.0,))):
+        places = [i for i, p in enumerate(ppos.tolist()) if p[0] in xs and 160 <= p[1] <= 240]
+        for _ in range(n):
+            i, psi, a = int(rng.choice(places)), float(rng.uniform(0, 2 * np.pi)), rng.uniform(0, 2 * np.pi)
+            prior = ppos[i] + 10 * torch.tensor([math.cos(a), math.sin(a)], device=DEV)
+            c = torch.nonzero((ppos - prior).norm(dim=1) <= 40)[:, 0]
+            r = localize_gate(view(ppos[i], psi, sp_q), maps[c], ppos[c], sp_q, sp_g, kq, lq, prior, 40.0, (d_far,), ppos[i])
+            rows.append(dict(kind=kind, err=float((r['vote_dense'] - ppos[i]).norm()), delta_hat=r[f'delta_hat_{d_far:g}'],
+                             margin=r[f'margin_{d_far:g}'], **{k: r[k] for k in ('support', 'support2', 's1', 'eps')}))
+    S = pd.DataFrame(rows)
+    eps_max = S[S.kind == 'texture'].eps.quantile(0.9)
+    S['open'] = S.margin > eps_max
+    viol = int(((S.margin > S.eps) & (S.err > d_far)).sum())
+    print('selfcheck_gate (means by kind):')
+    print(S.groupby('kind')[['err', 'support', 's1', 'delta_hat', 'margin', 'eps', 'open']].mean().round(3).to_string())
+    print(f'eps_max {eps_max:.3f}; frames with margin > their own eps but wrong: {viol}')
+    t, f = S[S.kind == 'texture'], S[S.kind == 'flat']
+    assert (t.err <= 5).mean() >= 0.9, 'W+ should localise on texture'
+    assert t.open.mean() >= 0.7 and f.open.mean() <= 0.2, (t.open.mean(), f.open.mean())
+    assert viol == 0, 'the computable certificate certified a wrong answer: check delta_hat and s1'
+
+
+selfcheck_gate()
+'''
+
+VISLOC_GATE = [
+('markdown', r'''
+# Khi nào tin $W^+$, khi nào giữ vị trí thô: kiểm thử cổng tin cậy trên UAV-VisLoc (Kaggle GPU T4 ×2)
+
+**Câu hỏi.** Lúc bay không có nhãn mặt đất, nên hệ thống không biết trước ảnh đang ở đô thị hay ở ruộng, rừng, mặt nước. Nó phải tự quyết định: báo vị trí $W^+$ tìm được, hay giữ vị trí thô (vị trí ước lượng khi mất GPS). Hệ quả chứng chỉ của báo cáo ($\Delta>2\varepsilon$) cần tư thế thật $G^*$ nên không dùng được lúc bay.
+
+**Lần chạy trước** (`wplus_visloc.ipynb`, bản chạy `Downloads\test3432.ipynb`, 28/11/2026): $W^+$ vote + dense đúng trong 25 m ở 27,9 % ảnh, sai số trung vị 47,5 m, so với 64,7 m nếu chỉ báo vị trí thô. Ở ba chuyến 05, 08, 10, sai số trung vị của $W^+$ lại lớn hơn vị trí thô. Ba chuyến này cũng có số phiếu trung bình của cụm thắng thấp nhất (52,8; 56,5; 58,7). Đó là quan sát theo chuyến, nhìn bảng rồi mới thấy; notebook này kiểm tra nó theo từng ảnh, với ngưỡng chọn trung thực.
+
+**Chứng chỉ tính được lúc bay.** Gọi $\hat t$ là tư thế $W^+$ trả về, $P$ là token của ảnh drone, $G_t$ là bản đồ nhìn từ tư thế $t$, và $d(\cdot,\cdot)$ là một khoảng cách thoả bất đẳng thức tam giác. Đặt
+$$s_1=d(P,G_{\hat t}),\qquad \hat\Delta(d_0)=\min_{t:\ \|C_t-\hat C\|>d_0} d(G_{\hat t},G_t).$$
+Cả hai không cần nhãn; $\hat\Delta$ chỉ dùng bản đồ. **Mệnh đề:** nếu tư thế thật $t^*$ nằm trong tập tư thế xét và $\varepsilon=d(P,G_{t^*})<\hat\Delta(d_0)-s_1$ thì $\|C^*-\hat C\|\le d_0$. Chứng minh: nếu không thì $\hat\Delta\le d(G_{\hat t},G_{t^*})\le s_1+\varepsilon$, mâu thuẫn. Vì vậy cổng "tin $W^+$ khi $\hat\Delta-s_1>\varepsilon_{\max}$" đúng mỗi khi lỗi thật $\varepsilon\le\varepsilon_{\max}$. Trên mặt nước, rừng, ruộng đồng nhất, bản đồ trông như nhau ở mọi tư thế nên $\hat\Delta\approx0$ và cổng đóng: không cần nhãn địa hình.
+
+Ở đây $d$ là khoảng cách RMS giữa các token đơn vị, $\sqrt{2-2\cos}$, với $\cos$ là cosine trung bình mà `dense_scores` đã tính. $d_0$ = 25 m (ngưỡng chính; cổng chứng chỉ ở 25 m là kết quả chính) và 50 m (phụ: bảo đảm yếu hơn nhưng vẫn tốt hơn vị trí thô khi $0{,}2V>50$ m). $\hat\Delta$ lấy trên lưới 1 token × 32 hướng của `dense`, rồi tinh chỉnh 5 tư thế tốt nhất như `vote + dense`, để gần với cực tiểu trên mọi tư thế. Lưới chỉ làm $\hat\Delta$ lớn hơn cực tiểu thật, tức làm chứng chỉ lạc quan hơn: phép kiểm mệnh đề dưới đây đo đúng phần đó.
+
+**Các tín hiệu cổng** (đều đọc được lúc bay): $n_1$ = số phiếu cụm thắng; $n_1-n_2$ (cụm nhì); độ giống dày của câu trả lời; biên chứng chỉ $\hat\Delta-s_1$; số phiếu trung bình của chuyến trên 60 ảnh chọn `K_CAM` (đã có trước khi định vị, không nhãn).
+
+**Giao thức** (chốt trước khi chạy):
+- Cùng ảnh, cùng vị trí thô có seed, cùng bản đồ, cùng ViT-B, cùng cách chọn `K_CAM` như `wplus_visloc.ipynb`; câu trả lời được gác cổng là `vote + dense`. Khi cổng đóng (hoặc $W^+$ không trả lời) thì báo vị trí thô.
+- Nhãn cho từng ảnh: $W^+$ "tốt hơn" nếu sai số của nó nhỏ hơn sai số của vị trí thô ($0{,}2V$). Cổng "chọn đúng" nếu mở đúng khi $W^+$ tốt hơn và đóng đúng khi không.
+- Ngưỡng mỗi tín hiệu chọn theo kiểu **bỏ một chuyến** (leave-one-flight-out): chọn trên 9 chuyến để tối đa số ảnh chọn đúng, áp lên chuyến còn lại. Cổng chứng chỉ không chỉnh ngưỡng: $\varepsilon_{\max}$ = phân vị 90 % của $\varepsilon$ (cần nhãn) trên 9 chuyến kia.
+- **Kết quả chính:** cổng chứng chỉ so với "luôn tin $W^+$": McNemar chính xác trên "chọn đúng" và sign test qua các chuyến trên sai số trung vị. Các ảnh liên tiếp chồng nhau nên $p$ gộp là lạc quan; sign test theo chuyến là phép thử trung thực.
+- Báo thêm: AUC của từng tín hiệu (khả năng tách ảnh $W^+$ tốt hơn), đường độ phủ, cổng "biết nhãn" (cận trên), và ngưỡng chọn trên chính tập thử (ghi rõ là chọn trên tập thử).
+- **Kiểm mệnh đề:** đếm ảnh có $\hat\Delta-s_1>\varepsilon$ (với $\varepsilon$ thật của ảnh) mà vẫn sai quá $d_0$. Mệnh đề dự đoán 0, trừ hai phần gần đúng: $\hat\Delta$ tính trên lưới đã tinh chỉnh chứ không trên mọi tư thế, và `dense_scores` bỏ token ra ngoài ô vệ tinh (tập token đổi theo tư thế nên bất đẳng thức tam giác chỉ gần đúng).
+
+**Không làm ở đây:** `dense` (vét hết) và các dòng bài báo của `wplus_visloc.ipynb`; $\Delta$ theo tư thế thật (Hệ quả của báo cáo) vì tốn thêm một lượt dày mỗi ảnh; lọc theo lộ trình, IMU.
+
+**Settings:** Accelerator `GPU T4 x2`, Internet `On` (clone repo DenseUAV, ô DEM), Input: dataset `hailong1610/uav-visloc-dataset` và model `mutilationnqk/vitb-global`. *Save & Run All*. Không train. Thời gian chưa đo; lượt $\hat\Delta$ thay cho lượt `dense` của lần trước (3,8 giờ cho cả hai). Đặt `FRAME_STEP = 2` ở Mục 4 để chạy nửa số ảnh.
+
+**Output** `/kaggle/working/visloc_gate/`: `nuances.csv`, `by_k_cam.csv`, `per_frame.csv`, `signals.csv`, `gates.csv`, `gates_by_flight.csv`, `certificate.csv`, `risk_coverage.png`.
+'''),
+('code', SETUP.replace('@OUT@', 'visloc_gate')),
+('markdown', r'''
+## 1. Các khối của $W^+$, tín hiệu cổng, tự kiểm
+
+Ô đầu chép nguyên từ `wplus_denseuav.ipynb` (`vote_pose`, `dense_scores`, tự kiểm `selfcheck_wplus`).
+''' + COMMON_MD + r'''
+Ô thứ hai:
+- `localize_gate`: `vote` và `vote + dense` như `localize_visloc` của `wplus_visloc.ipynb`, cộng các tín hiệu cổng: $n_1$, $n_2$, $s_1$, $\hat\Delta$, biên $\hat\Delta-s_1$. Khi có vị trí thật (chỉ để phân tích): $\varepsilon$ = khoảng cách tại đúng vị trí thật, hướng tốt nhất trong 128 hướng ($2{,}8^\circ$ mỗi bước).
+- `map_tokens`: token vệ tinh mà ảnh drone sẽ thấy nếu đứng ở tư thế $\hat t$; $\hat\Delta$ so chúng với bản đồ ở mọi tư thế lưới cách $\hat C$ hơn $d_0$, bằng chính `dense_scores`.
+
+**Tự kiểm** trên một thế giới tổng hợp có nửa phía Tây không đặc trưng (một vector token cộng 2 % kết cấu, như mặt nước): ở phía Đông $W^+$ phải đúng trong 5 m ở ít nhất 90 % ảnh; cổng chứng chỉ ($\varepsilon_{\max}$ = phân vị 90 % của $\varepsilon$ phía Đông) phải mở ở ít nhất 70 % ảnh phía Đông và đóng ở ít nhất 80 % ảnh phía Tây; và không ảnh nào có biên lớn hơn $\varepsilon$ của chính nó mà vẫn sai.
+'''),
+('code', WPLUS_CORE),
+('code', GATE_CORE),
+pick(VISLOC, '## 2. Dữ liệu'),
+pick(VISLOC, 'def flight(fl)'),
+pick(VISLOC, 'elevation-tiles-prod'),
+pick(VISLOC, 'NU = []'),
+pick(VISLOC, '## 3. ViT-B'),
+('code', VIT),
+('markdown', r'''
+## 4. Chọn `K_CAM` từng chuyến rồi định vị mọi ảnh, ghi tín hiệu cổng
+
+Như Mục 4 của `wplus_visloc.ipynb`: `K_CAM` chọn không nhãn theo số phiếu trung bình của cụm thắng trên 60 ảnh mỗi chuyến; rồi `localize_gate` cho mọi ảnh (hoặc một ảnh trên `FRAME_STEP`). Vị trí thật chỉ đi vào $\varepsilon$ (phân tích) và vào sai số.
+'''),
+('code', r'''
+K_CAMS = tuple(np.round(np.geomspace(0.45, 1.2, 8), 2))  # ground short side / AGL: chosen per flight without labels
+N_CAL = 60                                                # frames per flight that choose K_CAM
+PRIMARY = 25                                              # metres: success threshold (fixed)
+D_FARS = (25, 50)                                         # metres: radii d_0 of the certificate, 25 = primary (fixed)
+FRAME_STEP = 1                                            # 2 = every other frame (consecutive frames overlap): half the time
+
+
+@functools.lru_cache(maxsize=None)
+def qk(r):
+    """Drone kernels and centres for a disc of r drone tokens (callers round r to 0.05)."""
+    return query_kernels(r)
+
+
+def localize_all(q, Tq, M, geo, idx, K, dense):
+    """localize_gate for frames idx of the flight table q at camera constant K (as localize_all of wplus_visloc.ipynb).
+    One dict per frame (None: no tile in its search disc)."""
+    agl_med = float(q.agl.median())
+    side, radius = K * agl_med, SEARCH * geo.view
+    pri, tru = q[['pe', 'ps']].to_numpy(), q[['e', 's']].to_numpy()
+    cpos, TM = tile_set(M, geo, pri[idx], radius, side)
+    tree, out = cKDTree(cpos), []
+    for i in idx:
+        c = np.array(tree.query_ball_point(pri[i], radius), dtype=np.int64)
+        if len(c) == 0:
+            out.append(None)
+            continue
+        ratio = agl_med / q.agl[i]
+        kq, lq = qk(round(R_TOK * ratio / 0.05) * 0.05)  # ponytail: disc radius rounded to 0.05 tokens (<= 2.5 %) to reuse kernels
+        out.append(localize_gate(Tq[i].to(DEV), TM[torch.from_numpy(c)].to(DEV), torch.from_numpy(cpos[c]).float().to(DEV),
+                                 side / ratio / G, side / G, kq, lq, torch.from_numpy(pri[i]).float().to(DEV), radius,
+                                 D_FARS, torch.from_numpy(tru[i]).float().to(DEV) if dense else None, dense))
+    return out
+
+
+err_of = lambda r, t, k: np.inf if r is None else float(np.hypot(*(r[k].cpu().numpy() - t)))
+SIGS = ('support', 'support2', 'score_vote_dense', 's1', 'eps') + tuple(f'{k}_{d0}' for d0 in D_FARS for k in ('delta_hat', 'margin'))
+ROWS, CAL, t0 = [], [], time.time()
+for fl in FLIGHTS:
+    d, geo = flight(fl)
+    M = load_map(fl, geo)
+    cx, cy = to_px(geo, d.e.to_numpy(), d.s.to_numpy())
+    r = d.agl / d.agl.median()
+    q = d[(cx >= 0) & (cy >= 0) & (cx < M.shape[1]) & (cy < M.shape[0]) & (r >= AGL_BAND[0]) & (r <= AGL_BAND[1])]
+    q = q.reset_index(drop=True)
+    X = load_all(q.path, load)
+    Tq, truth = run2(tokens, X, 64), q[['e', 's']].to_numpy()
+    cal = np.unique(np.linspace(0, len(q) - 1, N_CAL).round().astype(int))
+    for K in K_CAMS:
+        for i, r in zip(cal, localize_all(q, Tq, M, geo, cal, K, False)):
+            CAL.append(dict(flight=fl, K_CAM=K, frame=q.filename[i], support=np.nan if r is None else r['support'],
+                            **{'err vote': err_of(r, truth[i], 'vote')}))
+    sup = pd.DataFrame(CAL).query('flight == @fl').groupby('K_CAM').support.mean()
+    K = float(sup.idxmax())
+    idx = np.arange(0, len(q), FRAME_STEP)
+    for i, r in zip(idx, localize_all(q, Tq, M, geo, idx, K, True)):
+        ROWS.append(dict(flight=fl, frame=q.filename[i], K_CAM=K, flight_support=float(sup.max()), agl=q.agl[i],
+                         answered=r is not None, **{k: np.nan if r is None else r[k] for k in SIGS},
+                         **{f'err {k}': err_of(r, truth[i], k) for k in ('vote', 'vote_dense')}))
+    print(f'{fl}: {len(idx)}/{len(d)} frames, K_CAM {K} (mean support {sup.round(1).to_dict()}), {time.time() - t0:.0f} s',
+          flush=True)
+    del M, X, Tq
+
+CF = pd.DataFrame(CAL)
+BYK = CF.groupby(['flight', 'K_CAM']).agg(support=('support', 'mean'), vote_25=('err vote', lambda e: 100 * (e <= PRIMARY).mean()))
+BYK.to_csv(f'{OUT}/by_k_cam.csv')
+'''),
+('markdown', r'''
+## 5. Kết quả
+
+- `signals`: AUC của từng tín hiệu cho câu hỏi "$W^+$ có tốt hơn vị trí thô không" (0,5 = vô dụng, 1 = tách hoàn hảo; nhãn chỉ dùng để chấm tín hiệu) và Spearman với sai số của $W^+$.
+- `gates`: mỗi quy tắc (luôn tin $W^+$, luôn giữ vị trí thô, từng tín hiệu với ngưỡng bỏ một chuyến, cổng chứng chỉ, cổng biết nhãn, ngưỡng chọn trên tập thử): độ phủ (tỉ lệ ảnh báo $W^+$), tỉ lệ trong 25 và 50 m, sai số trung vị và phân vị 90 %, tỉ lệ chọn đúng; McNemar trên "chọn đúng" so với luôn tin $W^+$ và với luôn giữ vị trí thô; số chuyến có sai số trung vị nhỏ hơn / lớn hơn luôn tin $W^+$ và sign test.
+- `gates_by_flight`: từng chuyến, với cổng chứng chỉ và cổng $n_1$.
+- `certificate`: kiểm mệnh đề trên dữ liệu thật.
+- `risk_coverage.png`: khi mở cổng cho phần trăm ảnh có tín hiệu cao nhất, sai số trung vị của câu trả lời và tỉ lệ ảnh mở mà $W^+$ tốt hơn.
+'''),
+('code', r'''
+from scipy.stats import mannwhitneyu
+import matplotlib.pyplot as plt
+
+R = pd.DataFrame(ROWS)
+R['err prior'] = R.flight.map(NU['drift (m)']).astype(float)  # the GPS-denied estimate: the truth moved DRIFT x V
+R['better'] = R['err vote_dense'] < R['err prior']           # label: W+ is the better answer for this frame
+R['gap'] = R.support - R.support2
+R.to_csv(f'{OUT}/per_frame.csv', index=False)
+FL, ans, better = R.flight.to_numpy(), R.answered.to_numpy(), R.better.to_numpy()
+ew, ep = R['err vote_dense'].to_numpy(), R['err prior'].to_numpy()
+print(f'{len(R)} frames of {R.flight.nunique()} flights, answered {100 * ans.mean():.2f} %; W+ vote + dense within '
+      f'{PRIMARY} m {100 * (ew <= PRIMARY).mean():.2f} %, median {np.median(ew):.1f} m; prior median {np.median(ep):.1f} m; '
+      f'W+ better than the prior on {100 * better.mean():.2f} % of frames')
+print('first run (wplus_visloc.ipynb, every frame, 28/11/2026): vote + dense within 25 m 27.9 %, median 47.5 m; prior 64.7 m')
+
+
+def mcnemar(new, ref):
+    """Exact McNemar: (lost, gained, two-sided p) of per-frame hits new against ref."""
+    b, c = int((ref & ~new).sum()), int((~ref & new).sum())
+    return b, c, binomtest(c, b + c).pvalue if b + c else 1.0
+
+
+SIGNALS = {'n1 (winning cluster support)': 'support', 'n1 - n2': 'gap', 'dense similarity of the answer': 'score_vote_dense',
+           **{f'certificate margin Delta_hat - s1 (d_0 {d0} m)': f'margin_{d0}' for d0 in D_FARS},
+           'flight mean support (calibration)': 'flight_support'}
+X = {name: np.where(ans, R[col].to_numpy(float), -np.inf) for name, col in SIGNALS.items()}
+
+SIG = {}
+for name, x in X.items():
+    a, b = x[ans & better], x[ans & ~better]
+    rho, p = spearmanr(x[ans], ew[ans])
+    SIG[name] = {'AUC (W+ better than prior)': mannwhitneyu(a, b).statistic / (len(a) * len(b)) if len(a) and len(b) else np.nan,
+                 'Spearman with W+ error': rho, 'p': p}
+SIG = pd.DataFrame.from_dict(SIG, orient='index')
+SIG.to_csv(f'{OUT}/signals.csv')
+display(SIG.round(4))
+
+
+def best_tau(x, lab):
+    """Threshold tau (open the gate if x >= tau) that maximises the frames where the gate picks the better answer."""
+    ok = np.isfinite(x)  # unanswered frames carry -inf and are never opened
+    cand = np.r_[-np.inf, np.unique(np.quantile(x[ok], np.linspace(0, 1, 201))), np.inf]
+    return cand[int(np.argmax([((ok & (x >= t)) == lab).sum() for t in cand]))]
+
+
+def lofo(fn):
+    """fn(train mask, test mask) -> gate on the test frames, for every flight left out in turn."""
+    o = np.zeros(len(R), bool)
+    for fl in np.unique(FL):
+        te = FL == fl
+        o[te] = fn(~te, te)
+    return o
+
+
+OPEN = {'always W+': ans.copy(), 'always prior': np.zeros(len(R), bool)}
+for name, x in X.items():
+    OPEN[f'{name}: LOFO threshold'] = lofo(lambda tr, te: ans[te] & (x[te] >= best_tau(x[tr], better[tr])))
+eps = R.eps.to_numpy()
+EPS_MAX = {fl: float(np.nanquantile(eps[(FL != fl) & ans], 0.9)) for fl in np.unique(FL)}
+eps_max = np.array([EPS_MAX[f] for f in FL])
+cert = lambda d0: f'certificate d_0 {d0} m: margin > eps_max (q90 of eps on the other flights)'
+for d0 in D_FARS:
+    OPEN[cert(d0)] = ans & (R[f'margin_{d0}'].to_numpy() > eps_max)
+CERT_GATE = cert(D_FARS[0])  # primary outcome, fixed in advance
+OPEN['oracle (labels; upper bound)'] = ans & better
+for name, x in X.items():
+    OPEN[f'{name}: threshold chosen on the test flights'] = ans & (x >= best_tau(x, better))
+
+right_w, right_p = OPEN['always W+'] == better, ~better
+
+
+def gate_row(o):
+    e = np.where(o, ew, ep)
+    right = o == better
+    by = pd.DataFrame({'fl': FL, 'g': e, 'w': np.where(ans, ew, ep)}).groupby('fl').median()
+    up, down = int((by.g < by.w).sum()), int((by.g > by.w).sum())
+    return {'coverage %': 100 * o.mean(), f'<= {PRIMARY} m %': 100 * (e <= PRIMARY).mean(), '<= 50 m %': 100 * (e <= 50).mean(),
+            'median err (m)': np.median(e), 'p90 err (m)': np.quantile(e, 0.9), 'right choice %': 100 * right.mean(),
+            **dict(zip(('lost vs always W+', 'gained vs always W+', 'p vs always W+'), mcnemar(right, right_w))),
+            **dict(zip(('lost vs always prior', 'gained vs always prior', 'p vs always prior'), mcnemar(right, right_p))),
+            'flights better than always W+': up, 'flights worse': down,
+            'sign p': binomtest(up, up + down).pvalue if up + down else 1.0}
+
+
+GATES = pd.DataFrame.from_dict({k: gate_row(o) for k, o in OPEN.items()}, orient='index')
+GATES.to_csv(f'{OUT}/gates.csv')
+display(GATES.round(4))
+
+SUP_GATE = 'n1 (winning cluster support): LOFO threshold'
+BYF = pd.DataFrame.from_dict({fl: {'frames': int(te.sum()), 'flight support': R.flight_support[te].iloc[0],
+                                   'W+ <= 25 m %': 100 * (ew[te] <= PRIMARY).mean(), 'W+ median (m)': np.median(ew[te]),
+                                   'prior err (m)': ep[te][0], 'W+ better %': 100 * better[te].mean(), 'eps_max': EPS_MAX[fl],
+                                   'certificate coverage %': 100 * OPEN[CERT_GATE][te].mean(),
+                                   'certificate median (m)': np.median(np.where(OPEN[CERT_GATE], ew, ep)[te]),
+                                   'n1 gate coverage %': 100 * OPEN[SUP_GATE][te].mean(),
+                                   'n1 gate median (m)': np.median(np.where(OPEN[SUP_GATE], ew, ep)[te])}
+                              for fl in np.unique(FL) for te in [FL == fl]}, orient='index')
+BYF.to_csv(f'{OUT}/gates_by_flight.csv')
+display(BYF.round(2))
+
+# the proposition on real frames: margin > eps (each frame's own eps) should never come with an error > d_0
+CERT = {}
+for d0 in D_FARS:
+    own, with_max = ans & (R[f'margin_{d0}'].to_numpy() > eps), OPEN[cert(d0)]
+    in_bound = with_max & (eps <= eps_max)
+    CERT[f'd_0 {d0} m'] = {'answered frames': int(ans.sum()),
+                           'margin > own eps': int(own.sum()),
+                           'of which wrong by more than d_0 (proposition says 0)': int((own & (ew > d0)).sum()),
+                           'certificate gate open (eps_max)': int(with_max.sum()),
+                           'of which eps <= eps_max': int(in_bound.sum()),
+                           'of those wrong by more than d_0 (proposition says 0)': int((in_bound & (ew > d0)).sum()),
+                           'gate open but eps > eps_max (no guarantee)': int((with_max & ~in_bound).sum())}
+CERT = pd.DataFrame(CERT)
+CERT.to_csv(f'{OUT}/certificate.csv')
+display(CERT)
+
+fig, ax = plt.subplots(1, 2, figsize=(11, 4))
+cov = np.linspace(0.02, 1, 50)
+for name, x in X.items():
+    if name.startswith('flight'):
+        continue
+    order = np.argsort(-x, kind='stable')
+    med, prec = [], []
+    for c in cov:
+        o = np.zeros(len(R), bool)
+        o[order[:max(1, round(c * len(R)))]] = True
+        o &= ans
+        med.append(np.median(np.where(o, ew, ep)))
+        prec.append(100 * better[o].mean() if o.any() else np.nan)
+    ax[0].plot(100 * cov, med, label=name)
+    ax[1].plot(100 * cov, prec, label=name)
+ax[0].axhline(np.median(ep), color='k', ls=':', label='always prior')
+ax[0].set(xlabel='frames reported as W+ (%)', ylabel='median error of the answer (m)')
+ax[1].set(xlabel='frames reported as W+ (%)', ylabel='opened frames where W+ beats the prior (%)')
+ax[0].legend(fontsize=7)
+fig.tight_layout()
+fig.savefig(f'{OUT}/risk_coverage.png', dpi=90)
+plt.show()
+print(sorted(os.listdir(OUT)))
+'''),
+('markdown', r'''
+## 6. Đọc kết quả (viết trước khi chạy, chưa có số)
+
+| Kết quả | Kết luận |
+|---|---|
+| Cổng chứng chỉ thắng "luôn tin $W^+$" ($p<0{,}05$ trên "chọn đúng") và giảm sai số trung vị ở đa số chuyến (sign test) | Biên $\hat\Delta-s_1$ đọc được lúc bay, không cần nhãn địa hình, đủ để quyết định khi nào lùi về vị trí thô. |
+| Cổng chứng chỉ đóng gần hết ở 05, 08, 10 và mở phần lớn ở 03, 06 | Đúng như dự đoán: mặt nước, rừng, đầm lầy cho $\hat\Delta\approx0$. Quan sát theo chuyến của lần trước được xác nhận theo từng ảnh. |
+| Kiểm mệnh đề: có ảnh "biên > $\varepsilon$ của chính nó" mà vẫn sai | Mệnh đề chỉ đúng trên một tập token cố định; `dense_scores` bỏ token ra ngoài ô vệ tinh. Cần đọc mọi ô quanh tư thế (ghép bản đồ) trước khi coi đây là chứng chỉ. |
+| Cổng chứng chỉ an toàn (không cấp cho câu sai) nhưng độ phủ rất thấp | $\varepsilon$ trên token lớn so với $\hat\Delta$: chứng chỉ quá thận trọng. Dùng nó như chặn trên, dùng $n_1$ hoặc độ giống dày cho phần còn lại. |
+| $n_1$ có AUC cao hơn biên chứng chỉ | Số phiếu là tín hiệu thực dụng tốt hơn; chứng chỉ giữ vai trò bảo đảm. |
+| Mọi AUC gần 0,5 | Không tín hiệu nào tách được: với token ViT-B hiện tại, câu hỏi "khi nào tin" chưa có lời đáp; cần mật độ khác (DINOv2 hoặc học trên VisLoc). |
+| Ngưỡng chọn trên tập thử tốt hơn hẳn ngưỡng bỏ một chuyến | Ngưỡng không chuyển giữa các vùng: phải hiệu chỉnh theo từng loại địa hình hoặc từng chuyến. |
+| Cổng biết nhãn (cận trên) chỉ hơn "luôn tin $W^+$" chút ít | Phần lớn ảnh $W^+$ đã tốt hơn vị trí thô; lợi ích của bất kỳ cổng nào là nhỏ. |
+
+**Giới hạn.** Như `wplus_visloc.ipynb`; thêm: $\varepsilon_{\max}$ lấy từ nhãn của các chuyến khác (giả thiết lỗi phân bố giống nhau giữa các vùng); $\hat\Delta$ lấy trên lưới tư thế đã tinh chỉnh, không trên mọi tư thế; $\hat\Delta$ đọc một ô vệ tinh cho mỗi tư thế; một vị trí thô mỗi ảnh (một seed).
+'''),
+]
+
+
+# ------------------------------------------------------------------ UAV-VisLoc: DINOv2 tokens against ViT-B tokens
+_gate_loop = pick(VISLOC_GATE, 'def localize_all')[1]
+DINO_LOOP = sub(sub(_gate_loop[:_gate_loop.index('\nROWS, CAL, t0')],
+                    "K_CAMS = tuple(np.round(np.geomspace(0.45, 1.2, 8), 2))  # ground short side / AGL: chosen per flight without labels\n"
+                    "N_CAL = 60                                                # frames per flight that choose K_CAM\n",
+                    "# K_CAM per flight as picked without labels (ViT-B vote support) by wplus_visloc / gate_visloc: a camera constant,\n"
+                    "# fixed here for both densities so that only the tokens differ\n"
+                    "K_RUN = {'01': 0.79, '02': 0.69, '03': 0.69, '04': 0.6, '05': 0.79, '06': 0.69, '08': 0.69, '09': 0.69, '10': 0.79, '11': 0.79}\n"),
+                "FRAME_STEP = 1                                            # 2 = every other frame (consecutive frames overlap): half the time",
+                "FRAME_STEP = 5                                            # every 5th frame of every flight: 1349 frames") + r'''
+ROWS, t0 = [], time.time()
+for fl in FLIGHTS:
+    d, geo = flight(fl)
+    M = load_map(fl, geo)
+    cx, cy = to_px(geo, d.e.to_numpy(), d.s.to_numpy())
+    r = d.agl / d.agl.median()
+    q = d[(cx >= 0) & (cy >= 0) & (cx < M.shape[1]) & (cy < M.shape[0]) & (r >= AGL_BAND[0]) & (r <= AGL_BAND[1])]
+    q = q.reset_index(drop=True)
+    idx = np.arange(0, len(q), FRAME_STEP)
+    X, truth = load_all(q.path[idx], load), q[['e', 's']].to_numpy()
+    for name, fn in TOKENS.items():
+        tokens = fn  # tile_set computes the satellite tokens with the global `tokens`
+        Tq = dict(zip(idx, run2(fn, X, 64)))  # localize_all reads Tq[i] for frame i of q
+        for i, r in zip(idx, localize_all(q, Tq, M, geo, idx, K_RUN[fl], True)):
+            ROWS.append(dict(density=name, flight=fl, frame=q.filename[i], K_CAM=K_RUN[fl], agl=q.agl[i], answered=r is not None,
+                             **{k: np.nan if r is None else r[k] for k in SIGS},
+                             **{f'err {k}': err_of(r, truth[i], k) for k in ('vote', 'vote_dense')}))
+        print(f'{fl} {name}: {len(idx)}/{len(d)} frames, K_CAM {K_RUN[fl]}, {time.time() - t0:.0f} s', flush=True)
+    del M, X, Tq
+'''
+
+VISLOC_DINO = [
+('markdown', r'''
+# Mật độ token khác cho $W^+$ trên UAV-VisLoc: DINOv2 so với ViT-B của DenseUAV (Kaggle GPU T4 ×2)
+
+**Vì sao.** Ba lần chạy trên UAV-VisLoc đều chỉ về cùng một nút thắt: mật độ token, không phải $W^+$.
+- `wplus_visloc.ipynb` (28/11/2026): vote, vote + dense, dense không khác nhau có ý nghĩa thống kê (27,9 % trong 25 m).
+- `gate_visloc.ipynb` (10/12/2026) đo được mức chênh. Với token ViT-B, ảnh drone ở đúng vị trí thật vẫn cách bản đồ $\varepsilon\approx0{,}98$ (trung vị; cosine 0,52). Bản đồ dời 25 m chỉ cách chính nó $\hat\Delta\approx0{,}45$. Chứng chỉ tính được không mở ở ảnh nào.
+
+ViT-B học trên DenseUAV (80 đến 100 m). UAV-VisLoc bay 290 đến 780 m trên mặt đất.
+
+**Notebook này** chỉ đổi mật độ token, giữ nguyên mọi thứ khác: cùng `localize_gate` (vote, vote + dense và các tín hiệu cổng), cùng ảnh, vị trí thô có seed, bản đồ.
+- **ViT-B DenseUAV**: token như mọi lần chạy trước (224 px, 14 × 14).
+- **DINOv2-B/14 có register** (`vit_base_patch14_reg4_dinov2.lvd142m` của timm): đặc trưng tổng quát, **không train**. Ảnh thu về 196 px để ra đúng lưới 14 × 14 trên cùng mảnh đất.
+
+Chỉ một biến thể DINOv2, chọn trước khi chạy, nên không có bước chọn trên tập thử.
+
+**Giữ cố định để chỉ mật độ khác nhau:**
+- `K_CAM` từng chuyến lấy đúng giá trị mà ViT-B đã chọn không nhãn ở các lần trước (01: 0,79; 02, 03, 06, 08, 09: 0,69; 04: 0,6; 05, 10, 11: 0,79). `K_CAM` là hằng số của camera, không phải của mật độ.
+- Một ảnh trên năm của mỗi chuyến (`FRAME_STEP = 5`): 1349 ảnh.
+
+**Mốc:** trên đúng các ảnh này, lần chạy cổng ngày 10/12 cho ViT-B 27,65 % trong 25 m, sai số trung vị 47,7 m, $\varepsilon$ trung vị 0,984, $\hat\Delta(25)$ trung vị 0,451 (tính từ `per_frame.csv` của lần đó). Dòng ViT-B ở đây phải ra gần như vậy. Có thể lệch rất nhỏ vì ô vệ tinh được tính theo lô khác.
+
+**Giao thức** (chốt trước khi chạy):
+- **Kết quả chính:** vote + dense trong 25 m, DINOv2 so với ViT-B trên cùng ảnh: McNemar chính xác, và sign test qua 10 chuyến trên tỉ lệ trong 25 m. Các ảnh liên tiếp chồng nhau nên $p$ của McNemar là lạc quan; sign test theo chuyến là phép thử trung thực.
+- **Phụ:** trong 5, 10, 50 m; sai số trung vị, trung bình, p90; $\varepsilon$, cosine tại vị trí thật, $\hat\Delta(25)$, tỉ số $\varepsilon/\hat\Delta$ (chứng chỉ cần $\varepsilon<\hat\Delta/2$); số ảnh có biên $\hat\Delta-s_1>\varepsilon$; AUC của số phiếu $n_1$ cho câu hỏi "$W^+$ có tốt hơn vị trí thô".
+- **Quyết định viết trước:** xem bảng ở Mục 6.
+
+**Settings:** Accelerator `GPU T4 x2`, Internet `On` (clone repo DenseUAV, ô DEM, trọng số DINOv2 từ Hugging Face qua timm), Input: dataset `hailong1610/uav-visloc-dataset` và model `mutilationnqk/vitb-global`. *Save & Run All*. Không train. Thời gian chưa đo; notebook không hiệu chỉnh `K_CAM` và định vị 2 × 1349 ảnh (lần chạy cổng: 6724 ảnh cùng phần hiệu chỉnh, 3,6 giờ).
+
+**Output** `/kaggle/working/visloc_dino/`: `nuances.csv`, `per_frame.csv`, `summary.csv`, `paired.csv`, `by_flight.csv`.
+'''),
+('code', SETUP.replace('@OUT@', 'visloc_dino')),
+pick(VISLOC_GATE, '## 1. Các khối'),
+('code', WPLUS_CORE),
+('code', GATE_CORE),
+pick(VISLOC, '## 2. Dữ liệu'),
+pick(VISLOC, 'def flight(fl)'),
+pick(VISLOC, 'elevation-tiles-prod'),
+pick(VISLOC, 'NU = []'),
+pick(VISLOC, '## 3. ViT-B'),
+('code', VIT),
+('markdown', r'''
+## 3b. DINOv2
+
+DINOv2 (Oquab và cộng sự, 2023), ViT-B/14 có 4 token register (Darcet và cộng sự, 2024), bản `vit_base_patch14_reg4_dinov2.lvd142m` của timm, không train lại.
+- Ảnh 224 px (đúng ảnh đưa vào ViT-B, cả ảnh drone lẫn ô vệ tinh) được thu nhỏ còn 196 px = 14 × 14 patch 14 px. Vì vậy lưới token và diện tích mặt đất của mỗi token giống hệt ViT-B, và mọi khối của $W^+$ (`G = 14`, đĩa 3 token, 2 × 16 ô) giữ nguyên.
+- Bảng position embedding 37 × 37 của mô hình được timm nội suy về 14 × 14 khi nạp.
+- Chuẩn hoá ImageNet như ViT-B. Lấy patch token sau LayerNorm cuối (`forward_features`), bỏ token lớp và 4 register.
+- `TOKENS`: hai mật độ theo thứ tự ViT-B rồi DINOv2. `tile_set` đọc hàm `tokens` toàn cục, nên vòng lặp gán lại `tokens` trước mỗi lượt.
+'''),
+('code', r'''
+import timm
+
+DINO = 'vit_base_patch14_reg4_dinov2.lvd142m'  # DINOv2 ViT-B/14 with 4 registers (LVD-142M), no training: fixed in advance
+DINO_PX = 14 * G                                # 196 px: the 14 x 14 grid of ViT-B at 224 px over the same ground
+_dino = timm.create_model(DINO, pretrained=True, img_size=DINO_PX).eval()  # position embeddings resampled 37 x 37 -> 14 x 14
+assert tuple(_dino.patch_embed.grid_size) == (G, G), _dino.patch_embed.grid_size
+DINOS = {d: copy.deepcopy(_dino).to(d) for d in DEVS}
+
+
+def tokens_dino(x):
+    """(bs, 3, 224, 224) uint8 -> DINOv2 patch tokens on the same 14 x 14 grid (class token and registers dropped), fp16."""
+    d = x.device
+    x = F.interpolate((x.float() / 255 - IN_MEAN.to(d)) / IN_STD.to(d), size=(DINO_PX, DINO_PX), mode='bilinear',
+                      antialias=True, align_corners=False)
+    with torch.autocast('cuda', torch.float16):
+        return DINOS[d].forward_features(x)[:, DINOS[d].num_prefix_tokens:].half()
+
+
+TOKENS = {'ViT-B DenseUAV': tokens, 'DINOv2-B/14 reg': tokens_dino}
+print({k: tuple(run(f, torch.zeros(2, 3, 224, 224, dtype=torch.uint8), 2).shape) for k, f in TOKENS.items()})
+'''),
+('markdown', r'''
+## 4. Định vị các ảnh với cả hai mật độ
+
+`localize_all` chép nguyên từ `gate_visloc.ipynb` (gọi `localize_gate`), với `K_CAM` cố định theo `K_RUN` và một ảnh trên năm. Với mỗi chuyến: nạp bản đồ và ảnh drone một lần, rồi chạy từng mật độ (token ảnh drone, token ô vệ tinh, định vị). Vị trí thật chỉ đi vào $\varepsilon$ (phân tích) và vào sai số.
+'''),
+('code', DINO_LOOP),
+('markdown', r'''
+## 5. Kết quả
+
+- `summary`: mỗi mật độ: tỉ lệ trong 5, 10, 25, 50 m và sai số của vote + dense; vote trong 25 m; tỉ lệ ảnh $W^+$ tốt hơn vị trí thô và AUC của $n_1$; trung vị của cosine tại vị trí thật, $\varepsilon$, $s_1$, $\hat\Delta(25)$, $\varepsilon/\hat\Delta(25)$; số ảnh có biên lớn hơn $\varepsilon$ của chính nó.
+- `paired`: DINOv2 so với ViT-B trên cùng ảnh, McNemar chính xác ở từng ngưỡng (25 m là kết quả chính).
+- `by_flight`: từng chuyến, và sign test qua các chuyến trên tỉ lệ trong 25 m.
+'''),
+('code', r'''
+from scipy.stats import mannwhitneyu
+
+THR = (5, 10, 25, 50)
+R = pd.DataFrame(ROWS)
+R['err prior'] = R.flight.map(NU['drift (m)']).astype(float)  # the GPS-denied estimate: the truth moved DRIFT x V
+R['better'] = R['err vote_dense'] < R['err prior']
+R['cos at truth'] = 1 - R.eps ** 2 / 2                        # eps = sqrt(2 - 2 cos)
+R['eps / Delta_hat 25'] = R.eps / R.delta_hat_25
+R.to_csv(f'{OUT}/per_frame.csv', index=False)
+BASE, NEW = TOKENS
+
+
+def summary(g):
+    e, ok = g['err vote_dense'].to_numpy(), g.answered.to_numpy()
+    a, b = g.support[ok & g.better], g.support[ok & ~g.better]
+    return pd.Series({'frames': len(g), 'answered %': 100 * ok.mean(), **{f'<= {t} m %': 100 * (e <= t).mean() for t in THR},
+                      'median err (m)': np.median(e), 'mean err (m)': e.mean(), 'p90 err (m)': np.quantile(e, 0.9),
+                      f'vote <= {PRIMARY} m %': 100 * (g['err vote'] <= PRIMARY).mean(),
+                      'W+ better than prior %': 100 * g.better.mean(),
+                      'AUC of n1 (W+ better)': mannwhitneyu(a, b).statistic / (len(a) * len(b)) if len(a) and len(b) else np.nan,
+                      'median cos at truth': g['cos at truth'].median(), 'median eps': g.eps.median(),
+                      'median s1': g.s1.median(), 'median Delta_hat 25 m': g.delta_hat_25.median(),
+                      'median eps / Delta_hat 25 m': g['eps / Delta_hat 25'].median(),
+                      'frames margin 25 m > own eps': int((g.margin_25 > g.eps).sum()),
+                      'frames margin 50 m > own eps': int((g.margin_50 > g.eps).sum())})
+
+
+SUM = pd.DataFrame({k: summary(R[R.density == k]) for k in TOKENS})
+SUM.to_csv(f'{OUT}/summary.csv')
+display(SUM.round(3))
+A = SUM[BASE]
+print(f"anchor {BASE}: {A['frames']:.0f} frames, within 25 m {A['<= 25 m %']:.2f} %, median {A['median err (m)']:.1f} m, "
+      f"eps {A['median eps']:.3f}, Delta_hat {A['median Delta_hat 25 m']:.3f}; gate_visloc run (10/12/2026) on the same "
+      'frames: 1349, 27.65 %, 47.7 m, 0.984, 0.451')
+
+
+def mcnemar(new, ref):
+    """Exact McNemar: (lost, gained, two-sided p) of per-frame hits new against ref."""
+    b, c = int((ref & ~new).sum()), int((~ref & new).sum())
+    return b, c, binomtest(c, b + c).pvalue if b + c else 1.0
+
+
+E = R.set_index(['flight', 'frame', 'density'])['err vote_dense'].unstack('density')
+assert len(E) * 2 == len(R) and E.notna().all().all(), 'both densities must cover the same frames'
+PAIR = pd.DataFrame({f'<= {t} m': dict(zip(('lost', 'gained', 'p'), mcnemar(E[NEW].to_numpy() <= t, E[BASE].to_numpy() <= t)))
+                     for t in THR}).T
+PAIR.to_csv(f'{OUT}/paired.csv')
+display(PAIR)
+
+BYF = (R.assign(hit=100.0 * (R['err vote_dense'] <= PRIMARY))
+       .groupby(['flight', 'density'])
+       .agg(frames=('hit', 'size'), within_25=('hit', 'mean'), median_err=('err vote_dense', 'median'),
+            cos_truth=('cos at truth', 'median'), eps_over_delta=('eps / Delta_hat 25', 'median'))
+       .unstack('density'))
+BYF.to_csv(f'{OUT}/by_flight.csv')
+display(BYF.round(3))
+up, down = int((BYF.within_25[NEW] > BYF.within_25[BASE]).sum()), int((BYF.within_25[NEW] < BYF.within_25[BASE]).sum())
+sp = binomtest(up, up + down).pvalue if up + down else 1.0
+l, g_, p = PAIR.loc[f'<= {PRIMARY} m']
+print(f'PRIMARY: {NEW} vs {BASE}, vote + dense within {PRIMARY} m: {SUM.loc[f"<= {PRIMARY} m %", NEW]:.2f} vs '
+      f'{SUM.loc[f"<= {PRIMARY} m %", BASE]:.2f} %, lost {l:.0f} / gained {g_:.0f}, p = {p:.3g}; flights better {up}, '
+      f'worse {down}, sign p = {sp:.3g}')
+print(sorted(os.listdir(OUT)))
+'''),
+('markdown', r'''
+## 6. Đọc kết quả (viết trước khi chạy, chưa có số)
+
+| Kết quả | Kết luận và bước tiếp |
+|---|---|
+| Dòng ViT-B lệch xa mốc (27,65 %, 47,7 m, $\varepsilon$ 0,984, $\hat\Delta$ 0,451) | Có gì đó khác lần chạy cổng (dữ liệu, thư viện): chưa so được, kiểm tra trước. |
+| DINOv2 hơn ở ít nhất 9 trên 10 chuyến (sign p < 0,05) và McNemar p < 0,05 ở 25 m | Mật độ là nút thắt và DINOv2 nới được nó. Chạy đủ $W^+$ và cổng với DINOv2: mọi ảnh, `K_CAM` chọn không nhãn theo số phiếu của chính DINOv2. |
+| DINOv2 hơn nhưng chỉ ở 6 đến 8 chuyến | Có dấu hiệu, chưa đủ: một ảnh trên năm chỉ là 29 đến 215 ảnh mỗi chuyến. Chạy đủ mọi ảnh rồi mới kết luận. |
+| Không khác, hoặc DINOv2 kém hơn | Đặc trưng tổng quát không bắc được khoảng cách drone ở 300 đến 780 m với ảnh vệ tinh. Bước tiếp: học mật độ trên chính UAV-VisLoc, chia train/test theo chuyến. |
+| Cosine tại vị trí thật tăng rõ nhưng tỉ lệ trong 25 m không tăng | Ảnh drone giống bản đồ hơn, nhưng bản đồ cũng giống chính nó hơn ($\hat\Delta$ giảm theo). Thước đo đúng là tỉ số $\varepsilon/\hat\Delta$, không phải riêng $\varepsilon$. |
+| Có ảnh với biên $\hat\Delta-s_1$ lớn hơn $\varepsilon$ của chính nó | Lần đầu chứng chỉ tính được có thể mở trên dữ liệu thật. Đếm các ảnh đó và kiểm xem chúng có đúng trong $d_0$ không. |
+
+**Giới hạn.** Một biến thể DINOv2, chọn trước (B/14 có register). Lưới 14 × 14 như ViT-B: DINOv2 có thể tốt hơn ở lưới mịn hơn, nhưng mọi khối $W^+$ đang dùng `G = 14`. `K_CAM` lấy từ lựa chọn của ViT-B. Một ảnh trên năm. Các ảnh liên tiếp chồng nhau. Một vị trí thô mỗi ảnh (một seed).
+'''),
+]
+
+
+# ------------------------------------------------------------------ UAV-VisLoc: the gate notebook on DINOv2 tokens, every frame
+DINO_ONLY = sub(sub(pick(VISLOC_DINO, 'timm.create_model(DINO')[1], "import timm\n", r'''try:
+    import timm
+except ImportError:  # --no-deps: keep Kaggle's torch
+    subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '--no-deps', 'timm'], check=True)
+    __import__('importlib').invalidate_caches()
+    import timm
+IN_MEAN = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)  # ImageNet normalisation, as DINOv2 was trained
+IN_STD = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
+'''), "TOKENS = {'ViT-B DenseUAV': tokens, 'DINOv2-B/14 reg': tokens_dino}\n"
+      "print({k: tuple(run(f, torch.zeros(2, 3, 224, 224, dtype=torch.uint8), 2).shape) for k, f in TOKENS.items()})\n",
+      "tokens = tokens_dino  # every token here (drone images and satellite tiles) is DINOv2: tile_set and the loop read `tokens`\n"
+      "print(DINO, tuple(run(tokens, torch.zeros(2, 3, 224, 224, dtype=torch.uint8), 2).shape))\n")
+
+VISLOC_GATE_DINO = [
+('markdown', r'''
+# $W^+$ và cổng tin cậy trên UAV-VisLoc với token DINOv2, mọi ảnh (Kaggle GPU T4 ×2)
+
+**Vì sao.** Lần thử `dino_visloc.ipynb` (10/12/2026: một ảnh trên năm = 1349 ảnh, `K_CAM` cố định) đạt tiêu chí đã chốt trước. Vote + dense trong 25 m tăng từ 27,65 % (ViT-B) lên 39,73 % (DINOv2): mất 109 / được 272, tốt hơn ở 9/10 chuyến (sign p = 0,0215). Bảng quyết định viết trước khi chạy nói bước tiếp là chạy đủ.
+
+Lần thử còn cho hai quan sát chưa được kiểm:
+- Với DINOv2, chỉ vote (44,26 %) cao hơn vote + dense (39,73 %).
+- AUC của $n_1$ tăng từ 0,867 lên 0,922.
+
+**Notebook này** là `gate_visloc.ipynb`, với mọi token (ảnh drone và ô vệ tinh) là DINOv2-B/14 có register như `dino_visloc.ipynb`. Chạy mọi ảnh. `K_CAM` từng chuyến chọn không nhãn theo số phiếu của chính DINOv2, trên 60 ảnh với 8 giá trị từ 0,45 đến 1,2. Không cần checkpoint ViT-B.
+
+**Ảnh ngoài lần thử: không phải tập xác nhận độc lập.** 1349 ảnh của lần thử (ảnh thứ 0, 5, 10, ... của mỗi chuyến) đã được dùng để quyết định chạy DINOv2, và chính chúng cho thấy vote hơn vote + dense. Các phép thử chính tính trên **các ảnh còn lại** (khoảng 5375 ảnh) để không đếm những ảnh đó hai lần. Bảng cũng báo kết quả trên mọi ảnh.
+
+Nhưng các ảnh còn lại **không độc lập** với lần thử:
+- Hai ảnh liên tiếp cách nhau 60 đến 130 m, trong khi mỗi ảnh phủ 200 đến 550 m, nên mỗi ảnh ngoài lần thử chồng lên ảnh của lần thử nằm ngay cạnh nó.
+- Chúng thuộc đúng 10 chuyến đó. Đơn vị độc lập là chuyến bay, và cả 10 chuyến đều đã có trong lần thử.
+
+Vì vậy lần chạy này là **phép đo đầy đủ trên cùng các chuyến**, không phải một lần lặp lại độc lập. Bằng chứng cho DINOv2 vẫn là 9/10 chuyến của lần thử; notebook này kiểm xem kết quả đó có giữ được trên mọi ảnh không. Xác nhận độc lập cần chuyến bay hoặc bộ dữ liệu khác.
+
+**Giao thức** (chốt trước khi chạy):
+- **Kết quả chính 1 (mật độ):** DINOv2 so với ViT-B, vote + dense trong 25 m, trên các ảnh ngoài lần thử: McNemar chính xác và sign test qua 10 chuyến.
+  - ViT-B là lần chạy `gate_visloc.ipynb` ngày 10/12. Thêm output của lần chạy đó làm input (*Add Input* → notebook đó; cần thư mục `visloc_gate/`) thì notebook tự ghép theo (chuyến, ảnh).
+  - Không thêm thì kết quả chính 1 được tính sau, từ hai file `per_frame.csv`.
+- **Kết quả chính 2 (cổng):** cổng $n_1$ với ngưỡng bỏ một chuyến so với luôn tin $W^+$, trên sai số trung bình của từng chuyến (sign test qua 10 chuyến). Với ViT-B, kết quả này (10/10 chuyến) chỉ được tính sau khi chạy; ở đây nó được chốt trước.
+- **Phụ:**
+  - vote so với vote + dense (trên các ảnh ngoài lần thử);
+  - cổng $n_1$ đặt trên câu trả lời vote;
+  - p90 của từng chuyến;
+  - mọi bảng của `gate_visloc.ipynb` (AUC các tín hiệu, cổng chứng chỉ, kiểm mệnh đề).
+
+**Settings:** Accelerator `GPU T4 x2`, Internet `On` (ô DEM, trọng số DINOv2 từ Hugging Face qua timm). Input: dataset `hailong1610/uav-visloc-dataset`; tuỳ chọn: output của lần chạy `gate_visloc.ipynb` (ViT-B). *Save & Run All*. Không train. Thời gian chưa đo; lần chạy cổng với ViT-B mất 3,6 giờ.
+
+**Output** `/kaggle/working/visloc_gate_dino/`: như `gate_visloc.ipynb` (`nuances.csv`, `by_k_cam.csv`, `per_frame.csv`, `signals.csv`, `gates.csv`, `gates_by_flight.csv`, `certificate.csv`, `risk_coverage.png`), thêm `tests.csv` và `errors.csv`.
+'''),
+('code', SETUP.replace('@OUT@', 'visloc_gate_dino')),
+pick(VISLOC_GATE, '## 1. Các khối'),
+('code', WPLUS_CORE),
+('code', GATE_CORE),
+pick(VISLOC, '## 2. Dữ liệu'),
+pick(VISLOC, 'def flight(fl)'),
+pick(VISLOC, 'elevation-tiles-prod'),
+pick(VISLOC, 'NU = []'),
+('markdown', r'''
+## 3. DINOv2 (mọi token của notebook)
+
+Như Mục 3b của `dino_visloc.ipynb`: `vit_base_patch14_reg4_dinov2.lvd142m` của timm, không train. Ảnh 224 px thu về 196 px, ra lưới 14 × 14 token như ViT-B. Patch token sau LayerNorm cuối, bỏ token lớp và 4 register. Gán `tokens = tokens_dino`, nên mọi ô phía sau (token ảnh drone, `tile_set`) dùng DINOv2.
+'''),
+('code', DINO_ONLY),
+pick(VISLOC_GATE, '## 4. Chọn `K_CAM`'),
+pick(VISLOC_GATE, 'def localize_all'),
+pick(VISLOC_GATE, '## 5. Kết quả'),
+pick(VISLOC_GATE, 'GATES = pd.DataFrame.from_dict'),
+('markdown', r'''
+## 5b. Các phép thử chốt trước
+
+- `tests.csv`: mỗi dòng một phép thử. `new` và `ref` là tỉ lệ (%) với các phép thử trong 25 hoặc 50 m, và là sai số (m) với các phép thử về sai số. `lost` / `gained` là McNemar chính xác; `flights better` / `flights worse` là số chuyến `new` tốt hơn / kém hơn `ref`, kèm sign test.
+- `errors.csv`: sai số của câu trả lời cuối cùng, cho luôn tin vote + dense, cổng $n_1$ trên vote + dense, luôn tin vote, cổng $n_1$ trên vote, luôn giữ vị trí thô.
+'''),
+('code', r'''
+VIT_RUN = sorted(glob.glob(f'{INPUT}/**/visloc_gate/per_frame.csv', recursive=True))  # the ViT-B gate run, if attached
+R['qi'] = R.groupby('flight').cumcount() * FRAME_STEP  # frame index in its flight table (rows are in flight order)
+conf = (R.qi % 5 != 0).to_numpy()                     # outside the dino_visloc pilot (every 5th frame); same flights: not independent
+every = np.ones(len(R), bool)
+ev = R['err vote'].to_numpy()
+
+
+def by_flight(a, b, mask, agg='mean', lower=False):
+    """Flights where the per-flight agg of a beats that of b (larger, or smaller if lower), flights where it loses, and
+    the two-sided sign test p."""
+    d = pd.DataFrame({'fl': FL[mask], 'a': a[mask], 'b': b[mask]}).groupby('fl').agg(agg)
+    up, down = int((d.a > d.b).sum()), int((d.a < d.b).sum())
+    up, down = (down, up) if lower else (up, down)
+    return {'flights better': up, 'flights worse': down, 'sign p': binomtest(up, up + down).pvalue if up + down else 1.0}
+
+
+def hits_test(name, new, ref, mask):
+    l, g, p = mcnemar(new[mask], ref[mask])
+    return {'test': name, 'frames': int(mask.sum()), 'new': 100 * new[mask].mean(), 'ref': 100 * ref[mask].mean(),
+            'lost': l, 'gained': g, 'p': p, **by_flight(new.astype(float), ref.astype(float), mask)}
+
+
+TESTS = []
+if VIT_RUN:
+    V = pd.read_csv(VIT_RUN[0], dtype={'flight': str}).set_index(['flight', 'frame'])['err vote_dense']
+    ev_vit = V.reindex(pd.MultiIndex.from_frame(R[['flight', 'frame']])).to_numpy()
+    assert len(V) == len(R) and not np.isnan(ev_vit).any(), 'the ViT-B gate run must cover the same frames'
+    TESTS += [hits_test(f'PRIMARY 1: DINOv2 vs ViT-B, vote + dense <= {PRIMARY} m, outside the pilot', ew <= PRIMARY,
+                        ev_vit <= PRIMARY, conf),
+              hits_test(f'DINOv2 vs ViT-B, vote + dense <= {PRIMARY} m, every frame', ew <= PRIMARY, ev_vit <= PRIMARY, every),
+              hits_test('DINOv2 vs ViT-B, vote + dense <= 50 m, every frame', ew <= 50, ev_vit <= 50, every)]
+else:
+    print('the ViT-B gate run (visloc_gate/per_frame.csv) is not attached: PRIMARY 1 is computed afterwards from both files')
+eg = np.where(OPEN[SUP_GATE], ew, ep)
+TESTS += [{'test': 'PRIMARY 2: n1 gate (LOFO) vs always W+, mean error by flight (m)', 'frames': len(R), 'new': eg.mean(),
+           'ref': ew.mean(), **by_flight(eg, ew, every, lower=True)},
+          {'test': 'n1 gate (LOFO) vs always W+, p90 error by flight (m)', 'frames': len(R), 'new': np.quantile(eg, 0.9),
+           'ref': np.quantile(ew, 0.9), **by_flight(eg, ew, every, lambda s: s.quantile(0.9), True)},
+          hits_test(f'vote vs vote + dense, <= {PRIMARY} m, outside the pilot', ev <= PRIMARY, ew <= PRIMARY, conf),
+          hits_test(f'vote vs vote + dense, <= {PRIMARY} m, every frame', ev <= PRIMARY, ew <= PRIMARY, every)]
+TESTS = pd.DataFrame(TESTS).set_index('test')
+TESTS.to_csv(f'{OUT}/tests.csv')
+display(TESTS.round(4))
+
+xv, better_v = np.where(ans, R.support.to_numpy(float), -np.inf), ev < ep  # the same n1 gate, on the vote answer
+open_v = lofo(lambda tr, te: ans[te] & (xv[te] >= best_tau(xv[tr], better_v[tr])))
+ERRS = {}
+for k, (o, a) in {'always vote + dense': (ans, ew), 'n1 gate on vote + dense (LOFO)': (OPEN[SUP_GATE], ew),
+                  'always vote': (ans, ev), 'n1 gate on vote (LOFO)': (open_v, ev),
+                  'always prior': (np.zeros(len(R), bool), ew)}.items():
+    e = np.where(o, a, ep)
+    ERRS[k] = {'coverage %': 100 * o.mean(), f'<= {PRIMARY} m %': 100 * (e <= PRIMARY).mean(), '<= 50 m %': 100 * (e <= 50).mean(),
+               'median (m)': np.median(e), 'mean (m)': e.mean(), 'p90 (m)': np.quantile(e, 0.9), '> 200 m %': 100 * (e > 200).mean()}
+ERRS = pd.DataFrame(ERRS).T
+ERRS.to_csv(f'{OUT}/errors.csv')
+display(ERRS.round(2))
+print(sorted(os.listdir(OUT)))
+'''),
+('markdown', r'''
+## 6. Đọc kết quả (viết trước khi chạy, chưa có số)
+
+| Kết quả | Kết luận |
+|---|---|
+| Kết quả chính 1 đạt: McNemar p < 0,05 và ít nhất 9/10 chuyến (sign p < 0,05), trên các ảnh ngoài lần thử | Kết quả của lần thử giữ được trên mọi ảnh của cùng 10 chuyến. Dùng DINOv2 cho các lần chạy UAV-VisLoc sau; số báo cáo là số trên mọi ảnh của notebook này, kèm ghi chú rằng DINOv2 được chọn sau một lần thử trên chính các chuyến này. Chưa có xác nhận độc lập (cần chuyến bay hoặc bộ dữ liệu khác). |
+| Kết quả chính 1 không đạt | Lợi thế của lần thử không giữ được trên các ảnh còn lại, dù chúng chồng lên ảnh của lần thử: tập một trên năm đã lạc quan. Giữ kết luận "chưa rõ" và chưa thay mật độ. |
+| Kết quả chính 2 đạt (ít nhất 9/10 chuyến có sai số trung bình thấp hơn) | Cổng $n_1$ giảm sai số trung bình trên mật độ thứ hai, lần này được chốt trước. |
+| Vote hơn vote + dense trên các ảnh ngoài lần thử (McNemar p < 0,05, đa số chuyến) | Với DINOv2, bước kiểm dày (cosine trung bình) chọn sai cụm nhiều hơn là sửa đúng. Câu trả lời nên là vote, có cổng trên vote (dòng `n1 gate on vote` của `errors.csv`). Muốn báo như kết quả chính thì cần một lần chạy chốt trước, trên chuyến bay hoặc bộ dữ liệu khác. |
+| Cổng chứng chỉ vẫn đóng mọi ảnh | Như dự đoán từ lần thử: $\varepsilon/\hat\Delta$ = 1,83, trong khi chứng chỉ cần dưới 0,5. |
+
+**Giới hạn.** Như `gate_visloc.ipynb`. Thêm:
+- Ảnh ngoài lần thử thuộc cùng 10 chuyến và chồng lên ảnh của lần thử, nên không độc lập với lần thử (xem đầu notebook).
+- Một biến thể DINOv2, ở lưới 14 × 14.
+- ViT-B và DINOv2 có thể chọn `K_CAM` khác nhau cho cùng một chuyến, nên phép so 1 là so cả hai quy trình chứ không riêng mật độ.
+- Giao thức mô phỏng: vị trí thô luôn lệch đúng $0{,}2V$, và vùng tìm bán kính $V$ luôn chứa vị trí thật. Cổng được so với một vị trí thô có sai số cố định mà giao thức tự đặt, nên lợi ích của cổng phụ thuộc giả định này; ngoài thực tế độ trôi không biết trước và có thể vượt vùng tìm.
+- Bộ lọc "ảnh ngoài bản đồ" dùng vị trí thật. Nhưng 6 ảnh nó loại (chuyến 06: 344 ảnh, dùng 338) cũng nằm ngoài dải AGL, một bộ lọc không dùng nhãn, nên không ảnh nào bị loại chỉ vì nhãn.
+'''),
+]
+
+
 def write(cells, name):
     nb = {'cells': [{'cell_type': t, 'metadata': {}, 'source': s.strip('\n').splitlines(keepends=True),
                      **({'outputs': [], 'execution_count': None} if t == 'code' else {})} for t, s in cells],
@@ -1998,3 +2773,6 @@ write(PAPER, 'f1_paper_denseuav.ipynb')
 write(MASK, 'mask_wplus_denseuav.ipynb')
 write(VISLOC, 'wplus_visloc.ipynb')
 write(VISLOC_KNOWN, 'wplus_visloc_known.ipynb')
+write(VISLOC_GATE, 'gate_visloc.ipynb')
+write(VISLOC_DINO, 'dino_visloc.ipynb')
+write(VISLOC_GATE_DINO, 'gate_dino_visloc.ipynb')
