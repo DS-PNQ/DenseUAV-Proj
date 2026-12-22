@@ -9,6 +9,9 @@ import cv2
 from PIL import Image, TiffImagePlugin, TiffTags
 
 nb_path, work = sys.argv[1], sys.argv[2]
+MIRROR = 'mirror' in os.path.basename(nb_path)
+if MIRROR:  # its own copy of the data: photos 4..8 of flight 02 show the place logged 2 rows further down
+    work = os.path.join(work, 'mirror')
 root = os.path.join(work, 'fake_visloc')
 K_TRUE, GROUND, AGL, WM, N = 0.79, 40.0, 300.0, 0.5, 4000  # camera constant on the notebook's grid, terrain, height, world m/px, px
 LAT_TOP, LON_LEFT, EARTH_R, GX, GY = 30.02, 119.98, 6378137.0, 0.26, 0.30
@@ -57,6 +60,11 @@ if not os.path.exists(root):
         open(f'{root}/{fl}/{fl}.csv', 'w').write('num,filename,date,lat,lon,height,Omega,Kappa,Phi1,Phi2\n' + '\n'.join(rows) + '\n')
     open(f'{root}/satellite_ coordinates_range.csv', 'w').write('mapname,LT_lat_map,LT_lon_map,RB_lat_map,RB_lon_map,region\n')
 
+    if MIRROR:
+        im = {n: open(f'{root}/02/drone/02_{n:04d}.JPG', 'rb').read() for n in range(4, 11)}
+        for n in range(4, 9):
+            open(f'{root}/02/drone/02_{n:04d}.JPG', 'wb').write(im[n + 2])
+
 nb = json.load(open(nb_path, encoding='utf-8'))
 code = [''.join(c['source']) for c in nb['cells'] if c['cell_type'] == 'code']
 STUB_VIT = '''
@@ -87,6 +95,10 @@ TOKENS = {'ViT-B DenseUAV': tokens, 'DINOv2-B/14 reg': tokens_dino}
 code = [STUB_VIT if 'tokens = tokens_dino' in s else  # gate_dino_visloc.ipynb: DINOv2 is the only density
         STUB_DINO if 'timm.create_model(DINO' in s else
         re.sub(r"K_RUN = \{[^}]*\}", f"K_RUN = {{'01': {K_TRUE}, '02': {K_TRUE}}}", s) for s in code]
+if MIRROR:  # the fake flights are 1 km long: a wrong disc 2 V away is all they hold
+    code = [s.replace("SHIFTED = {'06': (99, 184, 6)}", "SHIFTED = {'02': (4, 8, 2)}").replace('FAR_V = 3.0 ', 'FAR_V = 2.0 ')
+            for s in code]
+    assert sum("'02': (4, 8, 2)" in s for s in code) == sum('FAR_V = 2.0 ' in s for s in code) == 1
 os.environ.update(WORK=work, INPUT=work, MPLBACKEND='Agg')
 g = {'display': print, '__name__': '__main__'}
 for i, s in enumerate(code):
@@ -95,6 +107,17 @@ for i, s in enumerate(code):
 
 R = g['R']
 assert (R.K_CAM == K_TRUE).all(), R.groupby('flight').K_CAM.first()
+if MIRROR:  # both flights localise (the repaired photos too), the mirror gate accepts right answers only, no wrong-disc hit
+    assert (R.groupby('flight')['err vote'].apply(lambda e: (e <= 25).mean()) >= 0.9).all() and R['shifted'].sum() == 5
+    assert (R.loc[R['shifted'], 'err vote'] <= 25).all() and R.has_far.any() and (R.loc[R.has_far, 'err far'] > 100).all()
+    assert np.allclose(np.hypot(R['e photo'] - R.e, R['s photo'] - R.s), R['err vote'])
+    N = g['SUM'].loc[('normal: true place in the disc', 'mirror')]
+    assert N['wrong among accepted %'] == 0 and N['right ones kept %'] >= 80, N
+    # exchanging every photo with its mirror image must exchange the winners and keep the threshold rule label-free
+    acc = g['mirror_gate'](R['n1 mirror'].to_numpy(), R['n1 photo'].to_numpy())[0]
+    assert not (acc & (R['n1 photo'] > R['n1 mirror']).to_numpy()).any()
+    print(f'dry run OK: K_CAM {K_TRUE}; vote median error {R["err vote"].median():.1f} m')
+    sys.exit()
 for k in ('vote_dense', 'dense'):
     if f'err {k}' in R:  # gate_visloc.ipynb has no `dense`
         assert (R.groupby('flight')[f'err {k}'].apply(lambda e: (e <= 25).mean()) >= 0.9).all(), k

@@ -4887,6 +4887,399 @@ print(sorted(os.listdir(OUT)))
 ]
 
 
+# ------------------------------------------------------------------ mirrored photos as decoys for the W+ vote (UAV-VisLoc)
+MIRROR_CORE = r'''
+Q_FDR = 0.10    # target share of wrong answers among the accepted ones (fixed in advance)
+WRONG_M = 100   # metres: an answer farther than this from the truth is at a wrong place (fixed in advance)
+
+
+@torch.no_grad()
+def vote_copies(copies, maps, ppos, sp_q, sp_g, kq, lq):
+    """The W+ vote (as localize_one) of every token set in copies (the photo, its mirror image) on the same map tiles:
+    [(position (2,), n1, n2)], n1 and n2 = supports of the two best clusters."""
+    dr = describe(maps, KR).flatten(0, 1)
+    P = (ppos[:, None] + (LR - G / 2) * sp_g).flatten(0, 1)
+    out = []
+    for tq in copies:
+        sim, s = rot_match(describe(tq[None], kq)[0], dr)
+        h = vote_pose((lq - G / 2) * sp_q, P, 1 - sim, s, rho=VOTE_RHO * sp_g)
+        out.append((h[0][0], h[0][2], h[1][2] if len(h) > 1 else 0.0))
+    return out
+
+
+def mirror_gate(x, d, q=Q_FDR):
+    """Target-decoy competition: x (n,) scores of the photos, d (n,) of their mirror images. A photo wins if x > d. The
+    threshold is the smallest t with (1 + mirror wins with d >= t) / (photo wins with x >= t) <= q. No label is read.
+    Returns (accepted mask, t); t = inf if no threshold reaches q."""
+    win, z = x > d, np.maximum(x, d)
+    best = np.inf
+    for t in np.unique(z):  # ascending: the first t that meets q is the smallest
+        if 1 + (~win & (z >= t)).sum() <= q * (win & (z >= t)).sum():
+            best = t
+            break
+    return win & (x >= best), best
+
+
+def fixed_tau(x, wrong, q=Q_FDR):
+    """Smallest threshold on x whose accepted frames hold at most a share q of wrong ones: needs labels."""
+    o = np.argsort(-x, kind='stable')
+    k = np.flatnonzero(np.cumsum(wrong[o]) <= q * np.arange(1, len(o) + 1))
+    return x[o][k[-1]] if len(k) else np.inf
+
+
+def selfcheck_mirror(n=100):
+    """Photos of the map (right) and photos of another world (no right answer exists), each against its mirror image."""
+    ppos, maps, view, sp_g = synthetic_world()
+    other = synthetic_world(1)[2]
+    sp_q = 80 / G
+    kq, lq = query_kernels(R_TOK * sp_g / sp_q)
+    x, d, wrong = [], [], []
+    for k, (i, psi, cand) in enumerate(synthetic_queries(ppos, 3 * n)):
+        t = (view if k < n else other)(ppos[i], psi, sp_q)
+        pair = (t, t.view(G, G, -1).flip(1).flatten(0, 1))  # a flipped image = flipped token columns in this world
+        (C, a, _), (_, b, _) = vote_copies(pair, maps[cand], ppos[cand], sp_q, sp_g, kq, lq)
+        if k == 0:
+            r = localize_one(t, maps[cand], ppos[cand], sp_q, sp_g, kq, lq)
+            assert torch.equal(r['vote'], C) and r['support'] == a, 'vote_copies must equal the vote of localize_one'
+        x.append(a), d.append(b), wrong.append(k >= n or float((C - ppos[i]).norm()) > 10)
+    x, d, wrong = map(np.array, (x, d, wrong))
+    fair = (x > d)[n:].mean()
+    acc, t = mirror_gate(x[:2 * n], d[:2 * n])
+    fdp, kept = wrong[:2 * n][acc].mean(), (acc & ~wrong[:2 * n]).sum() / (~wrong[:2 * n]).sum()
+    print(f'selfcheck_mirror: right photos beat their mirror image {100 * (x > d)[:n].mean():.0f} %, photos without a right '
+          f'answer {100 * fair:.0f} % (fair = 50); half wrong, q {Q_FDR}: threshold {t:.1f}, wrong among accepted '
+          f'{100 * fdp:.1f} %, right ones kept {100 * kept:.0f} %')
+    assert (x > d)[:n].mean() >= 0.95 and abs(fair - 0.5) <= 0.12, fair  # 0.12 = 3.4 standard errors at 200 photos
+    assert kept >= 0.8 and fdp <= 2 * Q_FDR, (kept, fdp)
+    assert mirror_gate(np.zeros(5), np.ones(5)) [1] == np.inf  # nothing wins: nothing is accepted
+
+
+selfcheck_mirror()
+'''
+
+MIRROR_REPAIR = r'''
+# flight 06: photos first..last sit at the row k further down the csv (telemetry out of step with the photos)
+SHIFTED = {'06': (99, 184, 6)}
+TELEMETRY = ['lat', 'lon', 'height', 'Omega', 'Kappa', 'Phi1', 'Phi2']
+
+
+def repair(d, fl):
+    """d with the telemetry of the photos numbered first..last taken from the row numbered k more; adds `shifted`."""
+    d = d.copy()
+    num = d.filename.str.extract(r'_(\d+)\.')[0].astype(int)
+    d['shifted'] = False
+    if fl in SHIFTED:
+        a, b, k = SHIFTED[fl]
+        src = d.set_index(num)[TELEMETRY]
+        m = num.between(a, b) & (num + k).isin(num)
+        d.loc[m, TELEMETRY] = src.loc[num[m] + k].to_numpy()
+        d.loc[m, 'shifted'] = True
+    return d
+
+
+'''
+
+MIRROR_LOOP = r'''
+K_CAMS = tuple(np.round(np.geomspace(0.45, 1.2, 8), 2))  # ground short side / AGL: chosen per flight without labels
+N_CAL = 60                                                # frames per flight that choose K_CAM
+FAR_V = 3.0                                               # wrong disc: centred at least this many views V from the truth
+
+
+@functools.lru_cache(maxsize=None)
+def qk(r):
+    """Drone kernels and centres for a disc of r drone tokens (callers round r to 0.05)."""
+    return query_kernels(r)
+
+
+def vote_all(T2, agl, agl_med, tiles, centres, radius, K):
+    """vote_copies of the photo and its mirror image for every search disc centre: rows (e, s, n1, n2) x 2, NaN position and
+    zero support where the disc holds no tile. T2 = (photo tokens, mirror tokens), tiles = (positions, tokens, tree)."""
+    side, (cpos, TM, tree) = K * agl_med, tiles
+    out = np.tile([np.nan, np.nan, 0.0, 0.0], (len(centres), 2, 1))
+    for i, c0 in enumerate(centres):
+        c = np.array(tree.query_ball_point(c0, radius), dtype=np.int64) if np.isfinite(c0).all() else []
+        if len(c) == 0:
+            continue
+        ratio = agl_med / agl[i]
+        kq, lq = qk(round(R_TOK * ratio / 0.05) * 0.05)  # disc radius rounded to 0.05 tokens (<= 2.5 %) to reuse kernels
+        r = vote_copies([t[i].to(DEV) for t in T2], TM[torch.from_numpy(c)].to(DEV),
+                        torch.from_numpy(cpos[c]).float().to(DEV), side / ratio / G, side / G, kq, lq)
+        out[i] = [[*C.tolist(), n1, n2] for C, n1, n2 in r]
+    return out
+
+
+ROWS, CAL, t0 = [], [], time.time()
+for fl in FLIGHTS:
+    d, geo = flight(fl)
+    M = load_map(fl, geo)
+    cx, cy = to_px(geo, d.e.to_numpy(), d.s.to_numpy())
+    r = d.agl / d.agl.median()
+    q = d[(cx >= 0) & (cy >= 0) & (cx < M.shape[1]) & (cy < M.shape[0]) & (r >= AGL_BAND[0]) & (r <= AGL_BAND[1])]
+    q = q.reset_index(drop=True)
+    X = load_all(q.path, load)
+    T2 = run2(tokens, X, 64), run2(tokens, X.flip(-1), 64)  # the photo and its left-right mirror image
+    pri, truth, agl, agl_med = q[['pe', 'ps']].to_numpy(), q[['e', 's']].to_numpy(), q.agl.to_numpy(), float(q.agl.median())
+    radius = SEARCH * geo.view
+    tiles_of = lambda c, K: (lambda p, t: (p, t, cKDTree(p)))(*tile_set(M, geo, c, radius, K * agl_med))
+    cal = np.unique(np.linspace(0, len(q) - 1, N_CAL).round().astype(int))
+    for K in K_CAMS:
+        v = vote_all([t[torch.from_numpy(cal)] for t in T2], agl[cal], agl_med, tiles_of(pri[cal], K), pri[cal], radius, K)
+        # the larger support of the two copies: exchanging them changes nothing, so the choice cannot favour the photo
+        CAL.append(dict(flight=fl, K_CAM=K, support=v[:, :, 2].max(1).mean(), photo=v[:, 0, 2].mean(), mirror=v[:, 1, 2].mean()))
+    sup = pd.DataFrame(CAL).query('flight == @fl').set_index('K_CAM').support
+    K = float(sup.idxmax())
+    tiles = tiles_of(pri, K)
+    # wrong disc: the prior of a random other frame of the flight, too far for the true place to be in it
+    rng, far = np.random.default_rng(100 + int(fl)), np.full_like(pri, np.nan)
+    for i in range(len(q)):
+        j = np.flatnonzero(np.hypot(*(pri - truth[i]).T) >= FAR_V * geo.view)
+        if len(j):
+            far[i] = pri[rng.choice(j)]
+    A, B = (vote_all(T2, agl, agl_med, tiles, c, radius, K) for c in (pri, far))
+    err = lambda v: np.nan_to_num(np.hypot(*(v[:, 0, :2] - truth).T), nan=np.inf)
+    f = pd.DataFrame({'flight': fl, 'frame': q.filename, 'shifted': q.shifted, 'K_CAM': K, 'agl': agl,
+                      'e': truth[:, 0], 's': truth[:, 1], 'pe': pri[:, 0], 'ps': pri[:, 1], 'has_far': np.isfinite(far[:, 0]),
+                      'err prior': DRIFT * geo.view, 'err vote': err(A), 'err far': err(B)})
+    for name, v in (('', A), (' far', B)):
+        for c, copy_ in enumerate(('photo', 'mirror')):
+            f[[f'{k} {copy_}{name}' for k in ('e', 's', 'n1', 'n2')]] = v[:, c]
+    ROWS.append(f)
+    pd.concat(ROWS).to_csv(f'{OUT}/per_frame.csv', index=False)  # after every flight, in case the session stops
+    print(f'{fl}: {len(q)}/{len(d)} frames, K_CAM {K}, vote <= 25 m {100 * (f["err vote"] <= 25).mean():.1f} %, wrong '
+          f'(> {WRONG_M} m) {100 * (f["err vote"] > WRONG_M).mean():.1f} %, no far disc {int((~f.has_far).sum())}, '
+          f'{time.time() - t0:.0f} s', flush=True)
+    del M, X, T2, tiles
+CAL = pd.DataFrame(CAL)
+CAL.to_csv(f'{OUT}/by_k_cam.csv', index=False)
+'''
+
+MIRROR_RESULTS = r'''
+import matplotlib.pyplot as plt
+
+R = pd.concat(ROWS, ignore_index=True)
+if R['shifted'].any():  # the repaired labels of flight 06 are used only if the photos confirm them
+    hit = R.loc[R['shifted'], 'err vote'].le(50).mean()
+    print(f'flight 06, {int(R["shifted"].sum())} photos on the repaired positions: vote within 25 m '
+          f'{100 * R.loc[R["shifted"], "err vote"].le(25).mean():.1f} %, within 50 m {100 * hit:.1f} % (published positions, '
+          f'run of 11/12/2026, vote + dense: 0 % and 8.1 %) ->', 'repaired positions kept' if hit >= 0.5 else 'photos dropped')
+    if hit < 0.5:
+        R = R[~R['shifted']].reset_index(drop=True)
+assert (R.loc[R.has_far, 'err far'] > WRONG_M).all(), 'an answer in a wrong disc lies near the truth: raise FAR_V'
+FL, FLS = R.flight.to_numpy(), sorted(R.flight.unique())
+coin = np.random.default_rng(7).random(len(R)) < 0.5
+use_far = coin & R.has_far.to_numpy()
+pickc = lambda a, b: np.where(use_far, R[b], R[a]).astype(float)
+COND = {'normal: true place in the disc': [R[c].to_numpy(float) for c in ('n1 photo', 'n1 mirror', 'err vote')],
+        'stress: half the discs are wrong': [pickc('n1 photo', 'n1 photo far'), pickc('n1 mirror', 'n1 mirror far'),
+                                             pickc('err vote', 'err far')]}
+x0, w0 = COND['normal: true place in the disc'][0], R['err vote'].to_numpy() > WRONG_M
+TAU = {fl: fixed_tau(x0[FL != fl], w0[FL != fl]) for fl in FLS}  # labels of the other flights, normal discs
+
+
+def rules(x, d, q=Q_FDR):
+    """Accepted frames of every rule; the mirror rule runs inside each flight and reads no label."""
+    m = np.zeros(len(x), bool)
+    for fl in FLS:
+        m[FL == fl] = mirror_gate(x[FL == fl], d[FL == fl], q)[0]
+    return {'mirror': m, 'fixed threshold (labels of other flights)': x >= np.array([TAU[f] for f in FL]),
+            'accept all': np.ones(len(x), bool)}
+
+
+CONTROL = []
+for cond, (x, d, e) in COND.items():
+    for rule, acc in rules(x, d).items():
+        for fl in FLS:
+            a, right = acc[FL == fl], e[FL == fl] <= WRONG_M
+            CONTROL.append({'condition': cond, 'rule': rule, 'flight': fl, 'accepted %': 100 * a.mean(),
+                            'wrong among accepted %': 100 * (a & ~right).sum() / max(a.sum(), 1),
+                            'right ones kept %': 100 * (a & right).sum() / max(right.sum(), 1)})
+CONTROL = pd.DataFrame(CONTROL)
+CONTROL.to_csv(f'{OUT}/control.csv', index=False)
+W = CONTROL.pivot_table(index=['condition', 'rule'], columns='flight', values='wrong among accepted %')
+print('wrong among accepted (%), by flight:')
+display(W.round(1))
+SUM = CONTROL.groupby(['condition', 'rule'])[['accepted %', 'wrong among accepted %', 'right ones kept %']].mean()
+SUM[f'flights above {100 * Q_FDR:.0f} %'] = (W > 100 * Q_FDR).sum(1)
+SUM.to_csv(f'{OUT}/summary.csv')
+print('means over flights:')
+display(SUM.round(2))
+
+
+def fairness(x, d, m):
+    """Share (%) of the frames in m whose photo beats its mirror image, by flight (ties count half), its mean over
+    flights and the two-sided sign test against 50 %."""
+    s = pd.Series(np.where(x == d, 0.5, x > d)[m]).groupby(FL[m]).mean() * 100
+    up, down = int((s > 50).sum()), int((s < 50).sum())
+    return {'frames': int(m.sum()), 'mean over flights %': s.mean(), 'flights above 50 %': up, 'flights below 50 %': down,
+            'sign p': binomtest(up, up + down).pvalue if up + down else 1.0, **s.round(1).to_dict()}
+
+
+far, xf, df = R.has_far.to_numpy(), R['n1 photo far'].to_numpy(), R['n1 mirror far'].to_numpy()
+zf = np.maximum(xf, df)
+top = far & (zf >= pd.Series(np.where(far, zf, np.nan)).groupby(FL).transform(lambda s: s.quantile(0.75)).to_numpy())
+xn, dn, en = COND['normal: true place in the disc']
+FAIR = pd.DataFrame.from_dict({'wrong disc, every frame': fairness(xf, df, far),
+                               'wrong disc, top quarter by the larger support': fairness(xf, df, top),
+                               f'true disc, answers > {WRONG_M} m off': fairness(xn, dn, en > WRONG_M),
+                               f'true disc, answers <= {WRONG_M} m (should be near 100)': fairness(xn, dn, en <= WRONG_M)},
+                              orient='index')
+FAIR.to_csv(f'{OUT}/fairness.csv')
+print('photo beats its mirror image:')
+display(FAIR.round(3))
+
+SWEEP = []
+for cond, (x, d, e) in COND.items():
+    for qq in (0.01, 0.05, 0.10, 0.20):
+        a = rules(x, d, qq)['mirror']
+        b = pd.DataFrame({'fl': FL, 'a': a, 'w': a & (e > WRONG_M), 'r': a & (e <= WRONG_M), 'n': e <= WRONG_M}).groupby('fl').sum()
+        SWEEP.append({'condition': cond, 'q %': 100 * qq, 'accepted %': 100 * a.mean(),
+                      'wrong among accepted %, mean over flights': 100 * (b.w / b.a.clip(lower=1)).mean(),
+                      'right ones kept %, mean over flights': 100 * (b.r / b.n.clip(lower=1)).mean()})
+SWEEP = pd.DataFrame(SWEEP)
+SWEEP.to_csv(f'{OUT}/sweep.csv', index=False)
+display(SWEEP.round(2))
+
+ep = R['err prior'].to_numpy()  # not accepted: keep the prior
+ERRS = {}
+for k, a in {**rules(xn, dn), 'keep the prior': np.zeros(len(R), bool)}.items():
+    e = np.where(a, en, ep)
+    ERRS[k] = {'accepted %': 100 * a.mean(), '<= 25 m %': 100 * (e <= 25).mean(), 'mean err (m)': e.mean(),
+               'median err (m)': np.median(e), 'p90 err (m)': np.quantile(e, 0.9), '> 200 m %': 100 * (e > 200).mean()}
+ERRS = pd.DataFrame.from_dict(ERRS, orient='index')
+ERRS.to_csv(f'{OUT}/errors.csv')
+display(ERRS.round(2))
+
+fig, ax = plt.subplots(1, 2, figsize=(11, 4))  # the share of wrong answers estimated without labels against the true one
+for a, (cond, (x, d, e)) in zip(ax, COND.items()):
+    for fl in FLS:
+        m = FL == fl
+        win, z = (x > d)[m], np.maximum(x, d)[m]
+        pts = [((1 + (~win & (z >= t)).sum()) / n, (win & (z >= t) & (e[m] > WRONG_M)).sum() / n)
+               for t in np.quantile(z, np.linspace(0, 0.98, 40)) for n in [(win & (z >= t)).sum()] if n >= 10]
+        if pts:
+            a.plot(*(100 * np.array(sorted(pts))).T, lw=1, label=fl)
+    a.plot([0, 60], [0, 60], 'k:')
+    a.set(title=cond, xlabel='estimated from the mirror images (%)', ylabel='true share of wrong answers (%)')
+ax[0].legend(fontsize=7, title='flight')
+fig.tight_layout()
+fig.savefig(f'{OUT}/estimated_vs_true.png', dpi=90)
+plt.show()
+
+lim = 100 * Q_FDR
+n_c, s_c = COND
+fdp = lambda c, r: SUM.loc[(c, r), 'wrong among accepted %']
+FIX = 'fixed threshold (labels of other flights)'
+held = {c: fdp(c, 'mirror') <= lim for c in COND}
+kept = SUM.loc[(n_c, 'mirror'), 'right ones kept %']
+lower = int((W.loc[(s_c, 'mirror')] < W.loc[(s_c, FIX)]).sum())
+higher = int((W.loc[(s_c, 'mirror')] > W.loc[(s_c, FIX)]).sum())
+p2 = binomtest(lower, lower + higher).pvalue if lower + higher else 1.0
+fair_bad = max(FAIR['mean over flights %'].iloc[:2]) > 50 and FAIR.loc[FAIR['mean over flights %'].iloc[:2].idxmax(), 'sign p'] < 0.05
+need = fdp(s_c, FIX) > lim and held[s_c] and lower > higher and p2 < 0.05
+print(f'PRIMARY 1 (error control, q {lim:.0f} %): ' + '; '.join(f'{c}: {fdp(c, "mirror"):.2f} % -> {"held" if h else "NOT held"}'
+                                                                 for c, h in held.items()))
+print(f'usefulness: right answers kept {kept:.1f} % (needs 50)')
+print(f'PRIMARY 2 (is the mirror needed? stress): fixed threshold {fdp(s_c, FIX):.2f} % wrong, mirror {fdp(s_c, "mirror"):.2f} %, '
+      f'mirror lower on {lower} / higher on {higher} flights, sign p {p2:.4f} -> {"yes" if need else "not shown"}')
+print('decoys unfair (photo wins more than half at wrong places):', bool(fair_bad))
+print('READING:', 'A' if all(held.values()) and kept >= 50 else 'B' if all(held.values()) else 'C' if fair_bad else 'D')
+print(sorted(os.listdir(OUT)))
+'''
+
+MIRROR = [
+('markdown', r'''
+# Ảnh lật gương làm cổng tin cậy cho $W^+$ trên UAV-VisLoc (Kaggle GPU T4 ×2)
+
+**Câu hỏi.** Khi nào nên tin vị trí mà $W^+$ báo, nếu không có nhãn? Cổng $n_1$ của lần chạy 11/12/2026 cần nhãn của các chuyến khác để chọn ngưỡng. Notebook này thử một cổng không đọc nhãn nào.
+
+**Ý tưởng.** Lật ảnh UAV trái-phải thì được một cảnh không có thật trên bản đồ, nên mọi vị trí tìm được cho ảnh lật đều sai. Cho ảnh thật và ảnh lật cùng bỏ phiếu trên cùng một đĩa tìm kiếm:
+- $x_i$ = số phiếu $n_1$ của ảnh thật, $d_i$ = số phiếu $n_1$ của ảnh lật. Ảnh thật thắng nếu $x_i>d_i$.
+- Ngưỡng là $t$ nhỏ nhất sao cho $\dfrac{1+\#\{\text{ảnh lật thắng},\,d_i\ge t\}}{\#\{\text{ảnh thật thắng},\,x_i\ge t\}}\le q$. Nhận các ảnh thắng có $x_i\ge t$.
+
+Nếu ở chỗ sai ảnh thật không thắng ảnh lật quá một nửa số lần, và các ảnh độc lập, thì tỉ lệ sai kỳ vọng trong các ảnh được nhận không quá $q$.
+
+**Nguồn.** Quy tắc cạnh tranh với mồi nhử có từ nhận dạng protein (target-decoy, Elias và Gygi 2007) và bộ lọc knockoff (Barber và Candès 2015). Ở đây mồi nhử là ảnh lật gương của chính ảnh UAV. $W^+$ sai khoảng một phần tư số ảnh, nên kiểm được cổng có loại câu sai hay không, và ảnh lật có cần thiết so với một ngưỡng cố định hay không.
+
+**Dữ liệu và phương pháp** như `gate_dino_visloc.ipynb`: 10 chuyến, mọi ảnh, token DINOv2-B/14, vị trí thô lệch $0{,}2V$, đĩa tìm bán kính $V$, không biết hướng bay. Ba điểm khác:
+- Câu trả lời là **vote** (không có bước kiểm chứng dày), vì $n_1$ chính là số phiếu của câu trả lời đó.
+- `K_CAM` chọn theo số phiếu **lớn hơn** trong hai bản. Đổi chỗ ảnh thật và ảnh lật thì lựa chọn không đổi, nên nó không thiên vị ảnh thật.
+- Chuyến 06, ảnh 99 đến 184: bảng toạ độ công bố lệch 6 dòng so với ảnh (lần chạy 11/12 của đồ án có 0/86 ảnh trong 25 m ở đúng đoạn này, còn trước và sau là 68,5 % và 73,8 %). Notebook dùng toạ độ đã sửa **chỉ khi** ít nhất một nửa số ảnh đó rơi trong 50 m; nếu không thì bỏ 86 ảnh.
+
+**Hai điều kiện thử**
+- *Bình thường:* đĩa tìm chứa vị trí thật.
+- *Khó:* với một nửa số ảnh (chọn ngẫu nhiên, seed cố định), đĩa tìm đặt ở chỗ khác của cùng chuyến, cách vị trí thật ít nhất $3V$. Ở đó mọi câu trả lời đều sai. Đây là lúc vị trí thô đã trôi quá xa.
+
+**Chốt trước khi chạy.** *Sai* = lệch quá 100 m. $q=10\,\%$. Cổng chạy riêng trong từng chuyến.
+- **Kết quả chính 1, kiểm soát lỗi:** tỉ lệ sai trong các ảnh được nhận, trung bình qua các chuyến, không quá 10 % ở **cả hai** điều kiện.
+- **Hữu ích:** ở điều kiện bình thường giữ được ít nhất 50 % số câu trả lời đúng (trung bình qua các chuyến).
+- **Kết quả chính 2, ảnh lật có cần không:** so với một ngưỡng $n_1$ cố định, chọn bằng nhãn của 9 chuyến kia để sai không quá 10 %. Ảnh lật là cần nếu ở điều kiện khó ngưỡng cố định vượt 10 %, ảnh lật thì không, và ảnh lật có tỉ lệ sai thấp hơn trên đa số chuyến với sign test $p<0{,}05$.
+- **Mồi nhử có công bằng không** (phụ): ở đĩa sai, ảnh thật thắng ảnh lật bao nhiêu phần trăm; tính trên mọi ảnh và trên một phần tư có số phiếu cao nhất, vì cổng làm việc ở phần đó.
+
+| Kết quả | Cách đọc |
+|---|---|
+| A: kiểm soát được, giữ ít nhất 50 % | Dùng được làm cổng không cần nhãn cho $W^+$ |
+| B: kiểm soát được, giữ dưới 50 % | An toàn nhưng bỏ quá nhiều câu đúng; giữ cổng $n_1$ |
+| C: không kiểm soát được, mồi nhử thiên vị ảnh thật | Ảnh lật không giống chỗ sai đối với token DINOv2; bỏ ý này cho $W^+$ |
+| D: không kiểm soát được, mồi nhử công bằng | Lỗi đến từ chỗ khác (ảnh kề nhau phụ thuộc nhau); không kết luận, không chỉnh $q$ rồi chạy lại |
+
+**Đã biết trước khi viết** (từ `per_frame.csv` của lần chạy 11/12, câu trả lời vote, bỏ 86 ảnh trên): 44,5 % số ảnh trong 25 m, 25,3 % sai quá 100 m; ngưỡng $n_1$ cố định nhắm 10 % cho trung bình 10,9 % nhưng 15 đến 23 % ở các chuyến 01, 02, 08, 10. Chưa có con số nào về ảnh lật.
+
+**Mô phỏng tiêu chí** (số phiếu lấy lại từ lần chạy đó, số phiếu của ảnh lật là giả định, 150 lần mỗi trường hợp): nếu mồi nhử công bằng thì trung bình vượt 10 % ở 0 % số lần (bình thường) và 7 đến 17 % số lần (khó, tuỳ mức phụ thuộc giữa ảnh kề nhau), và cổng giữ khoảng 81 % và 72 % số câu đúng. Nếu ảnh thật thắng 60 % số lần ở chỗ sai thì điều kiện khó phát hiện được khoảng 9 trên 10 lần. Vì vậy một lần vượt nhẹ khi mồi nhử vẫn công bằng rơi vào dòng D, không phải bằng chứng chống lại ý tưởng.
+
+**Settings:** Accelerator `GPU T4 x2`, Internet `On`. Input: dataset `hailong1610/uav-visloc-dataset`. *Save & Run All*. Không train. Thời gian: ước khoảng 1,5 đến 2 giờ, ngoại suy từ lần chạy cổng DINOv2 (3,6 giờ) và tốc độ đo trên RTX 4060; chưa đo trên T4.
+
+**Output** `/kaggle/working/mirror_visloc/`: `per_frame.csv`, `control.csv`, `summary.csv`, `fairness.csv`, `sweep.csv`, `errors.csv`, `by_k_cam.csv`, `nuances.csv`, `estimated_vs_true.png`.
+'''),
+('code', SETUP.replace('@OUT@', 'mirror_visloc')),
+('markdown', r'''
+## 1. $W^+$, phép cạnh tranh với ảnh lật, tự kiểm
+
+Ô đầu chép nguyên từ `wplus_denseuav.ipynb`. Ô thứ hai:
+- `vote_copies`: bước vote của $W^+$ cho ảnh thật và ảnh lật trên cùng các ô vệ tinh; tự kiểm đòi kết quả bằng đúng `localize_one`.
+- `mirror_gate`: quy tắc ở đầu notebook, không nhận nhãn làm tham số.
+- `fixed_tau`: ngưỡng cố định, cần nhãn.
+
+**Tự kiểm** trên thế giới tổng hợp: ảnh chụp đúng bản đồ phải thắng ảnh lật ít nhất 95 %; ảnh chụp một thế giới khác (không có đáp án đúng) phải thắng khoảng một nửa; trộn hai loại bằng nhau thì cổng giữ ít nhất 80 % câu đúng.
+'''),
+('code', WPLUS_CORE),
+('code', MIRROR_CORE),
+pick(VISLOC, '## 2. Dữ liệu'),
+('code', sub(sub(pick(VISLOC, 'def flight(fl)')[1], 'def flight(fl):', MIRROR_REPAIR.strip('\n') + '\n\n\ndef flight(fl):'),
+             "    d.columns = d.columns.str.strip()\n", "    d.columns = d.columns.str.strip()\n    d = repair(d, fl)\n")),
+pick(VISLOC, 'elevation-tiles-prod'),
+pick(VISLOC, 'NU = []'),
+pick(VISLOC_GATE_DINO, '## 3. DINOv2'),
+('code', DINO_ONLY),
+('markdown', r'''
+## 4. Bỏ phiếu cho ảnh thật và ảnh lật, ở đĩa đúng và ở đĩa sai
+
+Mỗi chuyến: token của mọi ảnh và của ảnh lật (lật điểm ảnh rồi mới qua mạng), chọn `K_CAM` trên 60 ảnh, rồi bốn lượt vote cho mỗi ảnh (hai bản × hai đĩa). Đĩa sai lấy vị trí thô của một ảnh khác trong cùng chuyến, nên địa hình cùng loại và dùng lại đúng các ô vệ tinh đã có. Độ cao của ảnh giữ nguyên.
+'''),
+('code', MIRROR_LOOP),
+('markdown', r'''
+## 5. Kết quả
+
+- `summary`: trung bình qua các chuyến cho ba quy tắc ở hai điều kiện. `wrong among accepted %` là tỉ lệ sai trong các ảnh được nhận.
+- `fairness`: tỉ lệ ảnh thật thắng ảnh lật; ở chỗ sai cần không quá 50 %.
+- `sweep`: đổi $q$, chỉ để tham khảo.
+- `errors`: sai số cuối cùng khi ảnh không được nhận thì giữ vị trí thô.
+- Hình: tỉ lệ sai ước lượng từ ảnh lật so với tỉ lệ sai thật; đường nằm dưới đường chéo là an toàn.
+
+Ba dòng cuối in kết luận theo đúng bảng đọc ở đầu notebook.
+'''),
+('code', MIRROR_RESULTS),
+('markdown', r'''
+## 6. Giới hạn
+
+- 10 chuyến này đã được dùng để phát triển $W^+$ với DINOv2. Cổng ảnh lật chưa từng chạy trên chúng, nhưng đây vẫn không phải tập dữ liệu mới.
+- Ảnh kề nhau chồng lên nhau. Quy tắc giả định các ảnh độc lập, nên tỉ lệ sai của từng chuyến có thể dao động quanh $q$ nhiều hơn lý thuyết; vì vậy kết luận dựa trên trung bình qua 10 chuyến.
+- Cổng cần mọi ảnh của chuyến mới chốt được ngưỡng, nên đây là xử lý sau chuyến bay, chưa phải trong lúc bay.
+- Cảnh đối xứng gương làm $n_1$ của ảnh lật tăng: cổng bỏ thêm câu đúng chứ không nhận thêm câu sai. Cảnh lặp lại mà không đối xứng (dãy nhà giống nhau) thì ngược lại; phép thử ở đĩa sai nhắm vào trường hợp đó.
+- Điều kiện khó là mô phỏng: tỉ lệ đĩa sai 50 % do notebook đặt ra.
+'''),
+]
+
+
 def write(cells, name):
     nb = {'cells': [{'cell_type': t, 'metadata': {}, 'source': s.strip('\n').splitlines(keepends=True),
                      **({'outputs': [], 'execution_count': None} if t == 'code' else {})} for t, s in cells],
@@ -4913,3 +5306,4 @@ write(CAMPUS, 'wplus_campus_denseuav.ipynb')
 write(VARIANTS, 'wplus_variants_denseuav.ipynb')
 write(ONEW, 'onew_diff_denseuav.ipynb')
 write(DIFFTEST, 'diff_test_denseuav.ipynb')
+write(MIRROR, 'mirror_visloc.ipynb')
