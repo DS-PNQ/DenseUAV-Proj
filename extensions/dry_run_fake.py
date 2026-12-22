@@ -82,4 +82,19 @@ g = {'display': print, '__name__': '__main__'}
 for i, s in enumerate(code):
     print(f'===== code cell {i}', flush=True)
     exec(compile(s, f'cell{i}', 'exec'), g)
-print('K_STAR', g['K_STAR'])
+if 'K_STAR' in g:
+    print('K_STAR', g['K_STAR'])
+if 'diff_test' in os.path.basename(nb_path):  # run wplus_denseuav.ipynb in the same workdir first: the old rows must be equal
+    import pandas as pd
+    W, N = pd.read_csv(f'{work}/wplus/per_query.csv'), pd.read_csv(f'{work}/diff_test/per_query.csv')
+    assert (W['query'] == N['query']).all()
+    for r in (g['STAGE1'], g['HYBRID'], g['VOTE'], g['VOTE_DENSE']):
+        o = r if f'{r}: place' in W else f'{r} (K_CAM 1.0)'
+        assert (W[f'{o}: place'] == N[f'{r}: place']).all() and np.allclose(W[f'{o}: err (m)'], N[f'{r}: err (m)'], atol=1e-3), r
+    e = np.linalg.norm(N[[f"{g['B']}: east (m)", f"{g['B']}: south (m)"]].to_numpy() - N[['true east (m)', 'true south (m)']].to_numpy(), axis=1)
+    assert np.allclose(e, N[f"{g['B']}: err (m)"], atol=1e-3)
+    for p in (g['p_a'], g['p_b']):
+        assert (np.linalg.norm(g['pos'][p] - g['pos'][g['p1']], axis=1) <= 50 + 1e-6).all(), 'the chosen place must be a candidate'
+    z = g['block_test'](g['HYBRID'], g['HYBRID'])
+    assert z['diff'] == 0 and z['block p'] == 1 and len(pd.read_csv(f'{work}/diff_test/tests.csv')) == 7
+    print('dry run OK: stage 1, hybrid, vote and vote + dense equal wplus_denseuav.ipynb query by query')

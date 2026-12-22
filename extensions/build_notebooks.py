@@ -2,7 +2,8 @@
 # ViT-B patch tokens, mask_wplus_denseuav.ipynb (Feature 1 and W+ on building masks of the Inria network, as on
 # AIRS / Inria) and wplus_visloc.ipynb (Feature 1 and W+ on the real UAV flights of UAV-VisLoc, ViT-B tokens), its
 # known-heading variant wplus_visloc_known.ipynb and gate_visloc.ipynb (a label-free gate: W+ or the prior position) from
-# shared cells. Usage: build_notebooks.py [out_dir]
+# shared cells, and hsd_denseuav.ipynb (training notebook: Li et al. 2026, Hierarchical Spatial Discrimination, on
+# DenseUAV). Usage: build_notebooks.py [out_dir]
 import json, os, sys
 
 OUT_DIR = sys.argv[1] if len(sys.argv) > 1 else r'D:\theproject1'
@@ -436,7 +437,7 @@ def dense_scores(D, od, tiles, ppos, C, psi, sp_g, chunk=128):
     centre, and the satellite tokens they fall on from each pose (C (P, 2) metres, psi (P,)), read bilinearly in the
     candidate tile nearest C (tiles (n, d, G, G) north-up, centres ppos (n, 2), sp_g metres per token). Tokens that fall
     outside that tile are left out; a pose that keeps less than half of them scores -1."""
-    # ponytail: one tile per pose, the view's rim past that tile is dropped; mosaic all candidate tiles if that matters
+    # simplification: one tile per pose, the view's rim past that tile is dropped; mosaic all candidate tiles if that matters
     out = []
     for a in range(0, len(C), chunk):
         c, p = C[a:a + chunk], psi[a:a + chunk]
@@ -1629,7 +1630,7 @@ def localize_all(q, Tq, M, geo, idx, K, dense):
             out.append(None)
             continue
         ratio = agl_med / q.agl[i]
-        kq, lq = qk(round(R_TOK * ratio / 0.05) * 0.05)  # ponytail: disc radius rounded to 0.05 tokens (<= 2.5 %) to reuse kernels
+        kq, lq = qk(round(R_TOK * ratio / 0.05) * 0.05)  # simplification: disc radius rounded to 0.05 tokens (<= 2.5 %) to reuse kernels
         out.append(localize_visloc(Tq[i].to(DEV), TM[torch.from_numpy(c)].to(DEV), torch.from_numpy(cpos[c]).float().to(DEV),
                                    side / ratio / G, side / G, kq, lq, torch.from_numpy(pri[i]).float().to(DEV), radius, dense))
     return out
@@ -2027,7 +2028,7 @@ def localize_gate(tq, maps, ppos, sp_q, sp_g, kq, lq, prior, search, d_fars, tru
     sim, s = rot_match(dq, dr)
     hyps = vote_pose(oq, P, 1 - sim, s, rho=VOTE_RHO * sp_g)
     out = dict(vote=hyps[0][0], psi_vote=hyps[0][1], support=hyps[0][2], support2=hyps[1][2] if len(hyps) > 1 else 0.0,
-               m=len(lq))
+               m=len(lq), hyps=[[round(float(v), 3) for v in (*C, psi, n)] for C, psi, n in hyps])
     if not dense:
         return out
     D, od = F.normalize(tq[INNER].float(), dim=1), (CT[INNER] - G / 2) * sp_q
@@ -2197,7 +2198,7 @@ def localize_all(q, Tq, M, geo, idx, K, dense):
             out.append(None)
             continue
         ratio = agl_med / q.agl[i]
-        kq, lq = qk(round(R_TOK * ratio / 0.05) * 0.05)  # ponytail: disc radius rounded to 0.05 tokens (<= 2.5 %) to reuse kernels
+        kq, lq = qk(round(R_TOK * ratio / 0.05) * 0.05)  # simplification: disc radius rounded to 0.05 tokens (<= 2.5 %) to reuse kernels
         out.append(localize_gate(Tq[i].to(DEV), TM[torch.from_numpy(c)].to(DEV), torch.from_numpy(cpos[c]).float().to(DEV),
                                  side / ratio / G, side / G, kq, lq, torch.from_numpy(pri[i]).float().to(DEV), radius,
                                  D_FARS, torch.from_numpy(tru[i]).float().to(DEV) if dense else None, dense))
@@ -2227,6 +2228,11 @@ for fl in FLIGHTS:
     for i, r in zip(idx, localize_all(q, Tq, M, geo, idx, K, True)):
         ROWS.append(dict(flight=fl, frame=q.filename[i], K_CAM=K, flight_support=float(sup.max()), agl=q.agl[i],
                          answered=r is not None, **{k: np.nan if r is None else r[k] for k in SIGS},
+                         # not used here: positions (metres east, south), heading and attitude for a sequence filter or a
+                         # boresight fit on the csv; hyps = the top vote clusters [e, s, psi, support]
+                         **q.loc[i, ['e', 's', 'pe', 'ps', 'Phi1', 'Omega', 'Kappa']].to_dict(),
+                         **({} if r is None else dict(zip(('e_dense', 's_dense'), r['vote_dense'].tolist()),
+                                                      psi_dense=r['psi_vote_dense'], hyps=str(r['hyps']))),
                          **{f'err {k}': err_of(r, truth[i], k) for k in ('vote', 'vote_dense')}))
     print(f'{fl}: {len(idx)}/{len(d)} frames, K_CAM {K} (mean support {sup.round(1).to_dict()}), {time.time() - t0:.0f} s',
           flush=True)
@@ -2756,6 +2762,2131 @@ print(sorted(os.listdir(OUT)))
 ]
 
 
+# ------------------------------------------------------------------ Hierarchical Spatial Discrimination (Li et al. 2026) on DenseUAV
+HSD = [
+('markdown', r'''
+# Hierarchical Spatial Discrimination (Li và cs., 2026) trên DenseUAV (Kaggle GPU T4 ×2)
+
+**Bài báo.** Q. Li, H. Liu, J. Zhang, B. Li, J. Liu, *Hierarchical Spatial Discrimination for UAV Geo-Localization Under Continuous-Coverage Partial Matching*, Remote Sens. 2026, 18, 3368. Mỗi tầng của pipeline có một phần:
+- **Đặc trưng:** ViT-B, token sau khối "9" thay vì khối cuối, gộp bằng trung bình (GAP); không thêm tham số.
+- **Huấn luyện, DCM (đóng góp chính):** đầu mỗi epoch, ái lực giữa các ảnh vệ tinh $a(i,j;e)=(1-\alpha_e)\cos(f_i,f_j)\,d_{\rm norm}(i,j)+\alpha_e\cos(f_i,f_j)$ với $\alpha_e=\mathrm{clamp}\big(\tfrac{e-E_{\rm start}}{E_{\rm end}-E_{\rm start}},0,1\big)$; chia tham lam thành các nhóm $B$ ảnh có ái lực lớn (Algorithm 1) rồi xếp các cặp của cùng nhóm vào cùng batch. Đầu quá trình là "giống nhau nhưng ở xa", cuối là "giống nhau", thường là ô kề.
+- **Suy luận, SOEM (0,08 M tham số):** token khối 9 gộp về lưới $16\times16$; $S=\hat Z_d\hat Z_s^\top/\tau$; Dual-Softmax $M=\mathrm{softmax}_{\rm hàng}(S)\odot\mathrm{softmax}_{\rm cột}(S)$; độ tin cậy từng vùng $c_i=\mathrm{softmax}(\beta M_{i,:})^\top M_{i,:}$; CNN nhỏ rồi MLP cho $\hat y_{\rm IoU}$. Xếp lại top-$K$: $s_{\rm final}=(1-\gamma)s_{\rm global}+\gamma\hat y_{\rm IoU}$, $\gamma=0{,}95$, $K=10$.
+- **Hai giai đoạn:** (1) đóng băng backbone, chỉ học SOEM, batch ngẫu nhiên; (2) học cả hai với batch của DCM, mất mát $\mathcal L_{\rm W\text{-}InfoNCE}+\lambda\mathcal L_{\rm SOEM}$ (W-InfoNCE của Game4Loc: cặp chồng một phần là dương mềm).
+- DenseUAV không có IoU, nên dùng proxy $\tilde y=\max(0,1-d/80\,\mathrm m)$ và tối đa 5 địa điểm lân cận làm cặp bán dương.
+- Bảng 2 của bài báo: R@1 $94{,}55$ (không xếp lại), $96{,}22$ (+SOEM); SDM@1 $95{,}96 / 97{,}31$; SDM@3 $90{,}05 / 93{,}57$.
+
+**So với dự án.** Trên cùng 2331 query và giao thức DenseUAV gốc (gallery 3033 địa điểm × 6 ảnh): tầng 1 ViT-B D4 + DBA $90{,}26$, hybrid của densev4 $94{,}17$, $W^+$ vote + dense $95{,}50$ (`wplus_denseuav.ipynb`, 25/11/2026). Bài báo báo $96{,}22$, cao hơn mọi số của dự án. Notebook này chạy lại công thức của họ để so cặp từng query.
+
+**Mã của tác giả** (`anonymous.4open.science/r/Hierarchical-Spatial-Discrimination-GL-B7D4`, ảnh chụp 19/07/2026). Đã đọc README, `train_two_stage_dualsoft.py`, `train_denseuav.py`, `scripts/generate_denseuav_json.py` và `game4loc/` (`models/model.py`, `loss.py`, `trainer/trainer.py`, `sampler/ogc_sampler.py`, `dataset/denseuav_gta.py`, `dataset/gta.py`, `evaluate/university.py`). Notebook viết lại đúng phần mà lệnh DenseUAV trong README dùng, không clone repo. Mã và văn bản lệch nhau nhiều chỗ. Số $96{,}22$ do mã tạo ra, nên notebook theo mã, trừ hai chỗ in đậm:
+
+| Mục | Bài báo (văn bản) | Mã + lệnh README | Notebook |
+|---|---|---|---|
+| Backbone | ViT-Base, ImageNet-1K, timm | `vit_base_patch16_rope_reg1_gap_256.sbb_in1k` (RoPE, 1 register token), ảnh 384 | như mã |
+| "Lớp 9" | khối thứ 9 | chỉ số 9 đếm từ 0, tức khối thứ 10 (Mục 4.7: "ten transformer blocks") | như mã; bỏ 2 khối sau, chính xác vì chúng chạy sau khối 9 |
+| Giai đoạn 1 | 5 epoch, lr $10^{-4}$, batch 128, MSE | 5 epoch, batch 48, lr của SOEM $10^{-3}$, $\lambda=0{,}5$, smooth-L1 trọng số $0{,}25+0{,}75y$ | như mã |
+| Checkpoint giai đoạn 1 | | chọn theo R@1 trên test (không đổi, vì backbone đông băng) | epoch cuối |
+| Giai đoạn 2 | 10 epoch, lr $5\cdot10^{-5}$, batch 48, $\lambda=1$ | 10 epoch, lr backbone $10^{-4}$ (README không truyền `--stage2_lr`), lr SOEM $5\cdot10^{-4}$, $\lambda=0{,}1$ (mặc định) | như mã |
+| Nhãn SOEM trên DenseUAV | proxy khoảng cách $\tilde y$ | ma trận đơn vị: cặp của chính batch là 1, 3 cặp ngẫu nhiên khác là 0 (không có `--use_soft_label`) | như mã |
+| Cặp bán dương | $D=80$ m, tối đa 5 địa điểm | docstring của script gọi `--tile_diameter 100`, mặc định tối đa 30; README không ghi lệnh tạo json | **theo bài báo**: 80 m, 5 (mặc định); đặt `D_PROXY, N_NEIGH` = 100, 30 ở ô cấu hình (hoặc biến môi trường `HSD_D`, `HSD_NEIGH`) để chạy như script, khoảng gấp 4 số cặp mỗi epoch |
+| $d_{\rm norm}$ của DCM | khoảng cách giữa tâm các ô | bảng GPS chỉ có tên `H*.tif`, nên mọi ảnh `H*_old.tif` nhận toạ độ (0, 0) | **theo bài báo**: mọi ảnh của một địa điểm lấy GPS của địa điểm đó |
+| Điểm xếp lại | $(1-\gamma)s_{\rm global}+\gamma\hat y$ | trong top-$K$: chuẩn hoá min-max từng loại điểm rồi trộn với $\alpha=1-\gamma=0{,}05$, cộng $\max s_{\rm global}$ | như mã |
+| Gallery khi đánh giá | nhãn của benchmark | 2256 địa điểm không có query (ảnh vệ tinh của tập train) mang nhãn −1 và bị bỏ khỏi xếp hạng | báo cả hai |
+| Tăng cường ảnh | | `ImageCompression` trước `Resize`, trên ảnh gốc | sau `Resize`: ảnh được thu về $384\times384$ một lần, vì giải mã ảnh gốc ở mỗi lần lấy mẫu là quá chậm với 4 vCPU |
+| Lưới SOEM | "từ $16\times16$ về $G\times G$" | $24\times24$ token về $16\times16$ | như mã |
+| GPU | 1 RTX 4090 | | 2 T4, `DataParallel`; mất mát vẫn tính trên cả batch 48 |
+
+**Giao thức đánh giá.** `DenseUAVDatasetEval` của tác giả gắn nhãn −1 cho mọi ảnh gallery mà địa điểm không có query, và `compute_mAP` bỏ chúng khỏi xếp hạng: gallery chỉ còn 777 địa điểm (4662 ảnh) thay vì 3033 (18198). `test.py` của DenseUAV và mọi số của dự án xếp hạng trên cả 3033 địa điểm. Notebook tính cả hai trên cùng một ma trận điểm: **giao thức gốc** (để so với dự án) và **giao thức của tác giả** (để so với Bảng 2). Như trong mã, top-$K$ để xếp lại lấy trên toàn gallery.
+
+**Chốt trước khi chạy.** Mọi thông số như bảng; trọng số sau epoch cuối (README đánh giá `weights_e10`), không đánh giá trên test trong lúc học; $\gamma=0{,}95$, $K=10$ lấy từ bài báo; seed 1 như `train_denseuav.py` (dãy ngẫu nhiên của họ không tái tạo được). **Kết quả chính:** R@1 sau SOEM theo giao thức gốc. So cặp bằng McNemar chính xác với chính mô hình trước khi xếp lại, và với mọi dòng `...: place` trong `per_query.csv` của các notebook DenseUAV trước nếu được gắn (tầng 1, hybrid, $W^+$). Bảng quét $\gamma$ ở $K=10$ là chọn trên tập test, chỉ để tham khảo.
+
+**Settings:** Accelerator `GPU T4 x2`, Internet `On` (pip và trọng số timm), Input: dataset `netvoych1k/denseuav`; nên gắn thêm output của `wplus_denseuav.ipynb` (bản chạy 25/11) để có `per_query.csv` so cặp. *Save & Run All*.
+
+**Thời gian (chưa đo trên T4).** Mỗi epoch khoảng 108 nghìn cặp: 2256 địa điểm × 3 độ cao × (6 ảnh vệ tinh của chính nó + 2 ảnh × 5 lân cận), tức khoảng 216 nghìn ảnh 384 px. Ngoại suy từ RTX 4060 (44,6 ảnh/s khi học, 143 ảnh/s khi suy luận; trọng số ngẫu nhiên): giai đoạn 1 khoảng 2 giờ, giai đoạn 2 khoảng 1,3 giờ mỗi epoch, tổng 14 đến 18 giờ, hơn một phiên 12 giờ của Kaggle. Notebook lưu `ckpt.pt` sau mỗi epoch và tự dừng, không báo lỗi, khi epoch kế tiếp có thể vượt 11,3 giờ. Khi đó: gắn output của phiên vừa xong làm Input rồi *Save & Run All* lại; notebook học tiếp từ epoch đã lưu (ảnh được giải mã lại, khoảng 10 phút). Gắn một output có `weights_final.pt` thì notebook chỉ đánh giá.
+
+**Output** `/kaggle/working/hsd/`: `train_log.csv`, `summary.csv`, `paired.csv`, `by_height.csv`, `gamma_sweep.csv`, `per_query.csv`, `top10.npz` (top-10, điểm global, điểm SOEM), `weights_final.pt`; `ckpt.pt` khi chưa học xong.
+'''),
+('code', SETUP.replace('@OUT@', 'hsd')),
+('code', r'''
+T0 = time.time()  # the time guard counts from here: Kaggle ends a session at 12 h
+os.environ.setdefault('NO_ALBUMENTATIONS_UPDATE', '1')
+if 'DENSEUAV_ROOT' not in os.environ:  # Kaggle. timm as in the paper; albumentations 1.4 takes the authors' arguments
+    subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'timm==1.0.24', 'albumentations==1.4.24'], check=True)
+import random, shutil, warnings
+from collections import deque
+import cv2
+import timm
+import albumentations as A
+from albumentations.pytorch import ToTensorV2
+from scipy.stats import mannwhitneyu
+from torch import nn
+warnings.filterwarnings('ignore', module='albumentations')
+print('timm', timm.__version__, '| albumentations', A.__version__)
+
+MODEL = 'vit_base_patch16_rope_reg1_gap_256.sbb_in1k'  # README of the authors' code; the text says only "ViT-Base, IN-1K"
+PRETRAINED = os.environ.get('HSD_PRETRAINED', '1') == '1'  # the local dry run sets 0: no weights downloaded on the laptop
+IMG, LAYER, GRID = 384, 9, 16  # input side; tokens after block index 9 (0-based: the 10th block); SOEM regions GRID x GRID
+MEAN = STD = (0.5, 0.5, 0.5)   # timm data config of MODEL
+BATCH = int(os.environ.get('HSD_BATCH', 48))
+EPOCHS = tuple(int(e) for e in os.environ.get('HSD_EPOCHS', '5,10').split(','))  # stage 1 (SOEM warm-up), stage 2 (joint, DCM)
+LR, LR_HEAD = 1e-4, (1e-3, 5e-4)  # --lr 1e-4 in both stages (no --stage2_lr); SOEM head: 10 x lr, then half of that
+LAMBDA = (0.5, 0.1)            # SOEM loss weight per stage: the orchestrator's defaults, the README passes neither (text: 1.0)
+WD, WARMUP, CLIP = 0.01, 0.1, 100.0  # AdamW weight decay, warm-up epochs of the cosine schedule, gradient value clip
+K_SOFT = 1.0                   # W-InfoNCE sharpness k on DenseUAV
+# overlap proxy max(0, 1 - d / D) and neighbour places per drone image: paper text 80 m / 5 (default);
+# the json script's documented call 100 m / 30 (HSD_D=100 HSD_NEIGH=30, ~4x the pairs per epoch)
+D_PROXY, N_NEIGH = float(os.environ.get('HSD_D', 80)), int(os.environ.get('HSD_NEIGH', 5))
+TAU, BETA = 0.1, 50.0          # Dual-Softmax temperature, soft-argmax sharpness
+GAMMA, TOP_K = 0.95, 10        # re-ranking weight (README: --alpha_sweep 0.05 = 1 - gamma) and re-ranked candidates
+SEED = 1                       # Configuration.seed of train_denseuav.py
+WORKERS = int(os.environ.get('HSD_WORKERS', min(4, os.cpu_count())))
+LIMIT_S = 3600 * float(os.environ.get('HSD_HOURS', 11.3))
+random.seed(SEED), np.random.seed(SEED), torch.manual_seed(SEED)
+torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic = False, True  # as setup_system of the authors' code
+'''),
+('markdown', r'''
+## 1. Các thành phần và tự kiểm (không cần dữ liệu)
+
+- `DualSoftmaxIoUHead`: chép nguyên từ `game4loc/models/model.py` (CNN $1\to16\to8\to1$ với hai kernel $3\times3$ và một $1\times1$, MLP $256\to256\to64\to1$, sigmoid; 83 610 tham số).
+- `HSD`: backbone dùng chung cho hai view, cắt sau khối 9; descriptor = `fc_norm`(trung bình patch token), đầu vào SOEM = cùng các token gộp trung bình từ $24\times24$ về $16\times16$.
+- `winfonce`: `WeightedInfoNCE` của tác giả. Hàng $i$ là entropy chéo tới cặp của chính nó với trọng số $1-\varepsilon_i$ cộng entropy chéo tới phân phối đều với trọng số $\varepsilon_i$, $\varepsilon_i=1-\sigma(k\,w_i)$; lấy trung bình hai chiều drone→vệ tinh và ngược lại.
+- `soem_pairs`: mỗi drone với ảnh vệ tinh của chính cặp nó (nhãn 1) và 3 ảnh vệ tinh khác trong batch (nhãn 0).
+- `mes`: xáo trộn loại trừ của `DenseUAVGTADatasetTrain.shuffle`. Một cặp vào batch đang mở nếu drone và ảnh vệ tinh của nó chưa bị chặn; khi vào, nó chặn mọi ảnh vệ tinh ghép với drone của nó và mọi drone ghép với ảnh vệ tinh của nó. Chỉ giữ các batch đủ $B$ cặp.
+- `cliques`, `clique_order`: Algorithm 1 (`greedy_weighted_sampling`, `_cliques_to_pair_order` với `hard_ratio` 1). Ma trận bị che được cập nhật tại chỗ thay vì chép lại cho mỗi nhóm, nên cho đúng các lựa chọn của mã gốc, kể cả khi bằng nhau.
+- `rerank`: `dualsoft_rerank` của `evaluate/university.py`.
+
+Ô tự kiểm so `winfonce`, `cliques`, `rerank` với vòng lặp chép nguyên từ mã của tác giả; kiểm tính chất loại trừ của `mes`; và kiểm rằng cắt backbone sau khối 9 cho đúng token mà mã gốc lấy ở khối 9 của mô hình đủ 12 khối (trọng số ngẫu nhiên, không tải gì).
+'''),
+('code', r'''
+class DualSoftmaxIoUHead(nn.Module):
+    """SOEM head, copied from game4loc/models/model.py of the authors' code."""
+
+    def __init__(self, n_regions=GRID * GRID, temperature=TAU, sharpness=BETA):
+        super().__init__()
+        self.temperature, self.sharpness, self.grid_size = temperature, sharpness, int(round(n_regions ** 0.5))
+        self.spatial_encoder = nn.Sequential(
+            nn.Conv2d(1, 16, kernel_size=3, padding=1, bias=False), nn.ReLU(),
+            nn.Conv2d(16, 8, kernel_size=3, padding=1, bias=False), nn.ReLU(),
+            nn.Conv2d(8, 1, kernel_size=1, bias=True))
+        nn.init.constant_(self.spatial_encoder[0].weight, 1.0 / 9.0)
+        self.calibrate = nn.Sequential(nn.Linear(n_regions, 256), nn.ReLU(), nn.Linear(256, 64), nn.ReLU(),
+                                       nn.Linear(64, 1), nn.Sigmoid())
+        for i in (0, 2, 4):
+            nn.init.xavier_uniform_(self.calibrate[i].weight)
+        nn.init.constant_(self.calibrate[4].bias, -1.5)
+
+    def forward(self, d_pooled, s_pooled):
+        bsz, n_regions, _ = d_pooled.shape
+        g = self.grid_size
+        sim = torch.bmm(F.normalize(d_pooled, p=2, dim=-1), F.normalize(s_pooled, p=2, dim=-1).transpose(1, 2)) / self.temperature
+        mutual = F.softmax(sim, dim=2) * F.softmax(sim, dim=1)
+        confident_sim = (F.softmax(mutual * self.sharpness, dim=2) * mutual).sum(dim=2)
+        encoded = self.spatial_encoder(confident_sim.view(bsz, 1, g, g))
+        return self.calibrate(encoded.view(bsz, n_regions)).squeeze(-1)
+
+
+class HSD(nn.Module):
+    """DesModel of the authors' code as the DenseUAV run uses it: one backbone for both views, cut after block LAYER (the
+    later blocks only run after it, so the cut is exact); global descriptor = fc_norm(mean of the patch tokens); SOEM
+    input = the same tokens average-pooled from 24 x 24 to GRID x GRID; logit scale of the contrastive loss; SOEM head."""
+
+    def __init__(self, pretrained=PRETRAINED):
+        super().__init__()
+        self.backbone = timm.create_model(MODEL, pretrained=pretrained, num_classes=0, img_size=IMG)
+        assert isinstance(self.backbone.norm, nn.Identity) and self.backbone.num_prefix_tokens == 1  # GAP model, 1 register
+        self.backbone.blocks = self.backbone.blocks[:LAYER + 1]
+        self.logit_scale = nn.Parameter(torch.ones([]) * np.log(1 / 0.07))
+        self.head = DualSoftmaxIoUHead()
+
+    def forward(self, x, pooled=True):
+        t = self.backbone.forward_features(x)[:, self.backbone.num_prefix_tokens:]  # (B, 576, 768)
+        f = self.backbone.fc_norm(t.mean(1))
+        if not pooled:
+            return f
+        g = int(round(t.shape[1] ** 0.5))
+        return f, F.adaptive_avg_pool2d(t.transpose(1, 2).reshape(len(t), -1, g, g), GRID).flatten(2).transpose(1, 2)
+
+
+def winfonce(f1, f2, scale, w, k=K_SOFT):
+    """WeightedInfoNCE of the authors' loss.py, vectorised."""
+    S = scale * F.normalize(f1, dim=-1) @ F.normalize(f2, dim=-1).T
+    eps = 1 - torch.sigmoid(k * w)
+    one = lambda S: ((1 - eps) * (torch.logsumexp(S, 1) - S.diagonal()) + eps * (torch.logsumexp(S, 1) - S.mean(1))).mean()
+    return (one(S) + one(S.T)) / 2
+
+
+def soem_pairs(n, dev, n_neg=3):
+    """sample_dualsoft_pairs of the trainer with the identity IoU matrix (DenseUAV run, no --use_soft_label): every drone
+    with its own satellite image (target 1) and n_neg other satellite images of the batch drawn at random (target 0)."""
+    i = torch.arange(n, device=dev)
+    other = torch.rand(n, n, device=dev).fill_diagonal_(2).argsort(1)[:, :n_neg]  # the diagonal sorts last: never drawn
+    return (torch.cat([i, i.repeat_interleave(n_neg)]), torch.cat([i, other.reshape(-1)]),
+            torch.cat([torch.ones(n, device=dev), torch.zeros(n * n_neg, device=dev)]))
+
+
+def mes(order, d2s, s2d, B=BATCH):
+    """DenseUAVGTADatasetTrain.shuffle: pairs (drone, satellite, weight) taken in order; a blocked pair goes to the back of
+    the queue, 16384 misses in a row end the epoch, an unfinished last batch is dropped."""
+    pool, seen, out, cur, sb, db, miss = deque(order), set(), [], [], set(), set(), 0
+    while pool:
+        p = pool.popleft()
+        d, s = p[0], p[1]
+        if d not in db and s not in sb and (d, s) not in seen:
+            cur.append(p)
+            seen.add((d, s))
+            sb |= d2s[d]
+            db |= s2d[s]
+            miss = 0
+        else:
+            if (d, s) not in seen:
+                pool.append(p)
+            miss += 1
+            if miss >= 16384:
+                break
+        if len(cur) >= B:
+            out += cur
+            cur, sb, db = [], set(), set()
+    return out
+
+
+def cliques(W, B=BATCH):
+    """greedy_weighted_sampling of the authors' ogc_sampler.py (Algorithm 1) with the masked matrix kept up to date in
+    place instead of rebuilt for every clique."""
+    n = len(W)
+    Wm, free, out = W.copy(), np.ones(n, bool), []
+    np.fill_diagonal(Wm, -np.inf)
+
+    def take(k):
+        free[k] = False
+        Wm[k] = -np.inf
+        Wm[:, k] = -np.inf
+
+    while free.sum() >= B:
+        i, j = divmod(int(np.argmax(Wm)), n)
+        if Wm[i, j] == -np.inf:
+            break
+        c, mask = [i, j], np.zeros(n, bool)
+        mask[[i, j]] = True
+        take(i), take(j)
+        while len(c) < B and free.any():
+            s = W[:, mask].sum(axis=1)  # the same expression as the original, so the same rounding
+            s[~free] = -np.inf
+            s[mask] = -np.inf
+            k = int(np.argmax(s))
+            if s[k] == -np.inf:
+                break
+            c.append(k)
+            mask[k] = True
+            take(k)
+        out.append(c)
+    return out
+
+
+def clique_order(cl, pairs):
+    """_cliques_to_pair_order with hard_ratio 1: pairs grouped by the clique of their satellite image and shuffled inside
+    it, clique after clique; pairs whose satellite image is in no clique (fewer than B were left) shuffled at the end."""
+    of = {s: c for c, members in enumerate(cl) for s in members}
+    groups, rest = [[] for _ in cl], []
+    for p in pairs:
+        (groups[of[p[1]]] if p[1] in of else rest).append(p)
+    for g in groups:
+        random.shuffle(g)
+    random.shuffle(rest)
+    return [p for g in groups for p in g] + rest
+
+
+def rerank(S, top, r, alpha=1 - GAMMA):
+    """dualsoft_rerank of the authors' evaluate/university.py: inside each query's top-K, min-max normalise the global and
+    the SOEM scores, blend them alpha : 1 - alpha, and lift the list above the rest of the gallery (max global + blend)."""
+    g = np.take_along_axis(S, top, 1)
+    nrm = lambda a: (a - a.min(1, keepdims=True)) / (a.max(1, keepdims=True) - a.min(1, keepdims=True) + 1e-8)
+    out = S.copy()
+    np.put_along_axis(out, top, g.max(1, keepdims=True) + alpha * nrm(g) + (1 - alpha) * nrm(r), 1)
+    return out
+
+
+def hav(a, b, R=6371000.0):
+    """Haversine distance (m) between (lon, lat) degree arrays, broadcast over the leading axes."""
+    a, b = np.radians(a), np.radians(b)
+    h = np.sin((b[..., 1] - a[..., 1]) / 2) ** 2 + np.cos(a[..., 1]) * np.cos(b[..., 1]) * np.sin((b[..., 0] - a[..., 0]) / 2) ** 2
+    return 2 * R * np.arctan2(np.sqrt(h), np.sqrt(1 - h))
+
+
+def mcnemar(new, ref):
+    """Exact McNemar: (lost, gained, two-sided p) of per-query top-1 hits new against ref."""
+    b, c = int((ref & ~new).sum()), int((~ref & new).sum())
+    return b, c, binomtest(c, b + c).pvalue if b + c else 1.0
+
+
+def selfcheck_hsd():
+    g, rng = torch.Generator().manual_seed(0), np.random.default_rng(0)
+    # 1. W-InfoNCE against WeightedInfoNCE.loss of the authors' loss.py (loop copied)
+    f1, f2, w = torch.randn(6, 8, generator=g), torch.randn(6, 8, generator=g), torch.rand(6, generator=g)
+    S = 14.3 * F.normalize(f1, dim=-1) @ F.normalize(f2, dim=-1).T
+    eps = 1. - 1. / (1 + torch.exp(-K_SOFT * w))
+
+    def loss_ref(similarity_matrix, eps_all):
+        n, total_loss = similarity_matrix.shape[0], 0.0
+        for i in range(n):
+            total_loss += (1 - eps_all[i]) * (-1. * similarity_matrix[i, i] + torch.logsumexp(similarity_matrix[i, :], dim=0))
+            total_loss += eps_all[i] * (-1. / n * similarity_matrix[i, :].sum() + torch.logsumexp(similarity_matrix[i, :], dim=0))
+        return total_loss / n
+
+    assert torch.allclose(winfonce(f1, f2, torch.tensor(14.3), w), (loss_ref(S, eps) + loss_ref(S.T, eps)) / 2, atol=1e-5)
+
+    # 2. cliques against greedy_weighted_sampling of the authors' ogc_sampler.py (copied)
+    def gws_ref(W, clique_size):
+        n = W.shape[0]
+        available = np.ones(n, dtype=bool)
+        out = []
+        while available.sum() >= clique_size:
+            W_masked = W.copy()
+            W_masked[~available] = -np.inf
+            W_masked[:, ~available] = -np.inf
+            np.fill_diagonal(W_masked, -np.inf)
+            seed_i, seed_j = divmod(np.argmax(W_masked), n)
+            if W_masked[seed_i, seed_j] == -np.inf:
+                break
+            clique = [seed_i, seed_j]
+            available[seed_i] = available[seed_j] = False
+            while len(clique) < clique_size and available.any():
+                clique_mask = np.zeros(n, dtype=bool)
+                clique_mask[clique] = True
+                scores = W[:, clique_mask].sum(axis=1)
+                scores[~available] = -np.inf
+                scores[clique_mask] = -np.inf
+                best_c = np.argmax(scores)
+                if scores[best_c] == -np.inf:
+                    break
+                clique.append(best_c)
+                available[best_c] = False
+            out.append([int(c) for c in clique])
+        return out
+
+    W = rng.random((101, 101)).astype(np.float32)
+    W = (W + W.T) / 2
+    np.fill_diagonal(W, 0)
+    assert cliques(W, 8) == gws_ref(W, 8)
+
+    # 3. MES: inside a batch no later pair touches what an earlier pair blocked
+    d2s = {d: set(rng.choice(60, 8, replace=False).tolist()) for d in range(30)}
+    s2d = {}
+    for d, ss in d2s.items():
+        for s in ss:
+            s2d.setdefault(s, set()).add(d)
+    out = mes([(d, s, 1.0) for d in d2s for s in d2s[d]], d2s, s2d, 5)
+    assert out and len(out) % 5 == 0 and len({(d, s) for d, s, _ in out}) == len(out)
+    for b in range(0, len(out), 5):
+        bt = out[b:b + 5]
+        assert all(bt[y][0] not in s2d[bt[x][1]] and bt[y][1] not in d2s[bt[x][0]] for x in range(5) for y in range(x + 1, 5))
+
+    # 4. re-ranking against dualsoft_rerank of the authors' evaluate/university.py (loop copied)
+    S = rng.random((4, 30)).astype(np.float32)
+    top, r = np.argsort(S, 1)[:, ::-1][:, :10].copy(), rng.random((4, 10)).astype(np.float32)
+    new = S.copy()
+    for qi in range(4):
+        g_scores, r_scores = S[qi, top[qi]].copy(), r[qi]
+        g_min, g_max, r_min, r_max = g_scores.min(), g_scores.max(), r_scores.min(), r_scores.max()
+        blended = 0.05 * (g_scores - g_min) / (g_max - g_min + 1e-8) + 0.95 * (r_scores - r_min) / (r_max - r_min + 1e-8)
+        for lj, gj in enumerate(top[qi]):
+            new[qi, int(gj)] = g_max + blended[lj]
+    assert np.allclose(rerank(S, top, r, 0.05), new)
+
+    # 5. SOEM head size, sampled pairs
+    assert sum(p.numel() for p in DualSoftmaxIoUHead().parameters()) == 83610
+    pi, pj, y = soem_pairs(6, 'cpu')
+    assert ((pi == pj) == (y == 1)).all() and len(y) == 24 and len(set(zip(pi.tolist(), pj.tolist()))) == 24
+
+    # 6. the cut backbone gives the tokens DesModel._get_features takes at block LAYER of the full model (random weights)
+    full = timm.create_model(MODEL, pretrained=False, num_classes=0, img_size=IMG).eval()
+    cut = HSD(pretrained=False).eval()
+    cut.backbone.load_state_dict(full.state_dict(), strict=False)
+    got = {}
+    full.blocks[LAYER].register_forward_hook(lambda m, i, o: got.setdefault('x', o))
+    x = torch.randn(1, 3, IMG, IMG, generator=g)
+    with torch.no_grad():
+        full.forward_features(x)
+        f, p = cut(x)
+    t = full.norm(got['x'])[:, full.num_prefix_tokens:]
+    assert t.shape == (1, 576, 768)
+    assert torch.allclose(f, full.fc_norm(t.mean(1)), atol=1e-5)
+    assert torch.allclose(p, F.adaptive_avg_pool2d(t.reshape(1, 24, 24, 768).permute(0, 3, 1, 2), GRID).flatten(2).permute(0, 2, 1), atol=1e-5)
+    print(f'self-check OK: W-InfoNCE, Algorithm 1, re-ranking = the authors\' loops; MES exclusive '
+          f'({len(out)} of 240 pairs kept); backbone cut after block {LAYER} exact; SOEM head 83 610 parameters')
+
+
+selfcheck_hsd()
+'''),
+('markdown', r'''
+## 2. Dữ liệu và cặp huấn luyện
+
+- **Test** như `test.py` của DenseUAV và các notebook trước: 2331 ảnh drone của 777 địa điểm; gallery 3033 địa điểm × 6 ảnh (H80/H90/H100 × hai năm). Chỉ số địa điểm (`true place`) giống hệt `wplus_denseuav.ipynb`, để so cặp.
+- **Huấn luyện** như `scripts/generate_denseuav_json.py` ở chế độ `pos_semipos`: ảnh drone của địa điểm $p$ ở độ cao $h$ ghép với 6 ảnh vệ tinh của $p$ (trọng số 1) và với `H{h}.tif`, `H{h}_old.tif` của 5 địa điểm gần nhất trong 80 m, trọng số $\tilde y=1-d/80$ (haversine, $R=6\,371$ km).
+- **DCM** dùng $d_{\rm norm}$ = khoảng cách haversine giữa các địa điểm chia cho khoảng cách lớn nhất; sáu ảnh của một địa điểm chung một toạ độ.
+- Mọi ảnh được đọc bằng `cv2.imread` (BGR → RGB, như mã gốc) và thu về $384\times384$ bằng `INTER_LINEAR_EXACT` (đúng `A.Resize` của tác giả) **một lần**, lưu vào một mảng trên đĩa: khoảng 18 GB ở `/tmp`, không nằm trong output.
+'''),
+('code', r'''
+_gps = sorted(glob.glob(f'{INPUT}/**/Dense_GPS_ALL.txt', recursive=True))
+assert os.environ.get('DENSEUAV_ROOT') or _gps, \
+    f'DenseUAV not found under {INPUT}: attach the dataset netvoych1k/denseuav (Add Input). Attached: {os.listdir(INPUT)}'
+ROOT = os.environ.get('DENSEUAV_ROOT') or os.path.dirname(_gps[0])
+EARTH_R = 6378137.0  # same radius as evaluateDistance.latlog2meter
+
+
+def load_gps(root):
+    """class folder name -> (lon, lat), parsed the same way as evaluateDistance.py."""
+    gps = {}
+    for line in open(f'{root}/Dense_GPS_ALL.txt'):
+        p = line.split(' ')
+        gps[p[0].split('/')[-2]] = (float(p[1].split('E')[-1]), float(p[2].split('N')[-1]))
+    return gps
+
+
+def index(view):
+    """Sorted image paths of a split/view and their class folder names (sorted = grouped by class)."""
+    paths = sorted(glob.glob(f'{ROOT}/{view}/*/*'))
+    return paths, [os.path.basename(os.path.dirname(p)) for p in paths]
+
+
+# test: the same indices as the earlier DenseUAV notebooks
+q_paths, q_cls = index('test/query_drone')
+g_paths, g_cls = index('test/gallery_satellite')
+names = sorted(set(g_cls))
+place = {n: i for i, n in enumerate(names)}
+q_lab, g_lab = np.array([place[c] for c in q_cls]), np.array([place[c] for c in g_cls])
+Q = len(q_lab)
+gps = load_gps(ROOT)
+lon0, lat0 = np.mean(list(gps.values()), 0)
+ll = np.array([gps[n] for n in names])  # (lon, lat)
+xy = np.radians(ll - [lon0, lat0]) * [np.cos(np.radians(lat0)), 1] * EARTH_R
+pos = np.c_[xy[:, 0], -xy[:, 1]]  # metres (east, south)
+q_h = np.array([int(re.search(r'H(\d+)', os.path.basename(p)).group(1)) for p in q_paths])
+JUNK = ~np.isin(g_lab, q_lab)  # the authors' evaluation: gallery images of places without a query get label -1
+
+# training pairs: scripts/generate_denseuav_json.py with D = D_PROXY m and N_NEIGH neighbour places
+d_paths, d_cls = index('train/drone')
+s_paths, s_cls = index('train/satellite')
+tr = sorted(set(d_cls) & set(s_cls) & set(gps))  # valid_locs
+d_id = {(c, os.path.basename(p)): i for i, (p, c) in enumerate(zip(d_paths, d_cls))}
+s_id = {(c, os.path.basename(p)): i for i, (p, c) in enumerate(zip(s_paths, s_cls))}
+ND, NS = len(d_paths), len(s_paths)
+DIST = hav(np.array([gps[c] for c in tr])[:, None], np.array([gps[c] for c in tr])[None])  # (place, place) metres
+IOU = np.maximum(0, 1 - DIST / D_PROXY)
+np.fill_diagonal(IOU, 1.0)
+PAIRS, D2S, S2D, n_nb = [], {}, {}, []
+for a, c in enumerate(tr):
+    own = [s_id[(c, f'{h}{x}')] for h in ('H80', 'H90', 'H100') for x in ('.tif', '_old.tif') if (c, f'{h}{x}') in s_id]
+    nb = np.where((IOU[a] > 0) & (IOU[a] < 1))[0]
+    nb = nb[np.argsort(-IOU[a, nb])][:N_NEIGH]
+    n_nb.append(len(nb))
+    for h in ('H80', 'H90', 'H100'):
+        if (c, f'{h}.JPG') not in d_id:
+            continue
+        d = d_id[(c, f'{h}.JPG')]
+        semi = [(s, 1.0) for s in own] + [(s_id[(tr[b], f'{h}{x}')], float(IOU[a, b]))
+                                          for b in nb for x in ('.tif', '_old.tif') if (tr[b], f'{h}{x}') in s_id]
+        PAIRS += [(d, s, w) for s, w in semi]
+        D2S[d] = {s for s, _ in semi}
+        for s, _ in semi:
+            S2D.setdefault(s, set()).add(d)
+random.shuffle(PAIRS)  # DenseUAVGTADatasetTrain.__init__
+s_place = np.array([{c: i for i, c in enumerate(tr)}[c] for c in s_cls])  # training place of every satellite image
+DNORM = (DIST / DIST.max()).astype(np.float32)[np.ix_(s_place, s_place)]  # d_norm(i, j) of DCM, satellite image level
+if 'DENSEUAV_ROOT' not in os.environ:  # counts from the repo README
+    assert (len(q_paths), len(g_paths), len(names), len(tr), ND, NS) == (2331, 18198, 3033, 2256, 6768, 13536)
+w_semi = np.array([w for _, _, w in PAIRS if w < 1])
+print(f'{len(tr)} training places, {ND} drone and {NS} satellite images; nearest place {np.sort(DIST, 1)[:, 1].mean():.1f} m '
+      f'on average; {np.mean(n_nb):.2f} neighbour places per place (D {D_PROXY:g} m, at most {N_NEIGH}); {len(PAIRS)} pairs ({len(w_semi)} semi-positive, '
+      f'weight {w_semi.min():.2f} to {w_semi.max():.2f}, mean {w_semi.mean():.2f}). Test: {Q} queries, {len(g_paths)} '
+      f'gallery images of {len(names)} places, {JUNK.sum()} of them in places without a query')
+
+# every image once at IMG x IMG: rows = training drones, training satellites, queries, gallery
+CACHE = os.environ.get('HSD_CACHE', '/tmp/hsd_cache.npy')
+ALL = d_paths + s_paths + q_paths + g_paths
+OFF = np.cumsum([0, ND, NS, Q])
+if not os.path.exists(CACHE + '.ok'):
+    need, free = len(ALL) * IMG * IMG * 3, shutil.disk_usage(os.path.dirname(CACHE)).free
+    assert free > 1.05 * need, f'{free / 2**30:.0f} GB free at {os.path.dirname(CACHE)}, the cache needs {need / 2**30:.0f} GB'
+    t = time.time()
+    mm = np.lib.format.open_memmap(CACHE, 'w+', np.uint8, (len(ALL), IMG, IMG, 3))
+
+    def put(i):
+        im = cv2.cvtColor(cv2.imread(ALL[i]), cv2.COLOR_BGR2RGB)
+        mm[i] = cv2.resize(im, (IMG, IMG), interpolation=cv2.INTER_LINEAR_EXACT)
+
+    with ThreadPool(os.cpu_count()) as pool:  # cv2 releases the GIL
+        pool.map(put, range(len(ALL)))
+    mm.flush()
+    del mm
+    open(CACHE + '.ok', 'w').close()
+    print(f'{len(ALL)} images decoded and resized in {time.time() - t:.0f} s')
+IMGS = np.load(CACHE, mmap_mode='r')
+assert IMGS.shape == (len(ALL), IMG, IMG, 3)
+'''),
+('markdown', r'''
+## 3. Mô hình và huấn luyện hai giai đoạn
+
+- **Tăng cường** (`get_transforms` của `game4loc/dataset/gta.py`, `sat_rot=True`, `extra_color_aug=True`; drone và vệ tinh giống nhau): lật ngang cả hai ảnh của cặp với xác suất 0,5, rồi nén JPEG 90 đến 100, ColorJitter, một phép màu, làm mờ hoặc làm nét, GridDropout hoặc CoarseDropout, xoay bội 90°, chuẩn hoá.
+- **Một bước học:** hai view qua cùng backbone (hai T4 chia đôi batch), $\mathcal L=\mathcal L_{\rm W\text{-}InfoNCE}+\lambda\,\mathcal L_{\rm SOEM}$, AMP, cắt gradient theo giá trị 100, AdamW (weight decay 0,01), lịch cosine khởi động 0,1 epoch. Số bước của lịch = số cặp / $B$ (như `len(train_dataloader)` trước lần xáo đầu).
+- **Giai đoạn 1** (5 epoch): backbone đông băng; chỉ SOEM (lr $10^{-3}$) và `logit_scale` (lr $10^{-4}$) học; batch do `mes` dựng từ thứ tự ngẫu nhiên.
+- **Giai đoạn 2** (10 epoch): học cả mô hình (backbone $10^{-4}$, SOEM $5\cdot10^{-4}$). Đầu epoch $e$: descriptor của 13 536 ảnh vệ tinh với trọng số hiện tại, ái lực với $\alpha_e=(e-1)/9$ (`geo_dist,visual,1,10`), Algorithm 1 chia thành các nhóm 48 ảnh, xếp cặp theo nhóm rồi `mes`.
+- Lưu `ckpt.pt` sau mỗi epoch; dừng êm trước giới hạn 12 giờ (xem phần đầu). In tiến độ mỗi 500 bước.
+'''),
+('code', r'''
+model = HSD().to(DEV)
+net = nn.DataParallel(model)  # splits every batch over the GPUs; on one GPU it only adds the scatter
+AUG = A.Compose([
+    A.ImageCompression(quality_lower=90, quality_upper=100, p=0.5),
+    A.ColorJitter(brightness=0.15, contrast=0.15, saturation=0.15, hue=0.15, always_apply=False, p=0.5),
+    A.OneOf([A.RGBShift(r_shift_limit=20, g_shift_limit=20, b_shift_limit=20, p=1.0),
+             A.HueSaturationValue(hue_shift_limit=20, sat_shift_limit=30, val_shift_limit=20, p=1.0),
+             A.RandomBrightnessContrast(brightness_limit=0.2, contrast_limit=0.2, p=1.0),
+             A.RandomGamma(gamma_limit=(80, 120), p=1.0),
+             A.CLAHE(clip_limit=4.0, tile_grid_size=(8, 8), p=1.0)], p=0.4),
+    A.OneOf([A.AdvancedBlur(p=1.0), A.Sharpen(p=1.0)], p=0.3),
+    A.OneOf([A.GridDropout(ratio=0.4, p=1.0),
+             A.CoarseDropout(max_holes=25, max_height=int(0.2 * IMG), max_width=int(0.2 * IMG), min_holes=10,
+                             min_height=int(0.1 * IMG), min_width=int(0.1 * IMG), p=1.0)], p=0.3),
+    A.RandomRotate90(p=1.0),
+    A.Normalize(MEAN, STD),
+    ToTensorV2()])
+
+
+class Pairs(torch.utils.data.Dataset):
+    """DenseUAVGTADatasetTrain.__getitem__ on the cache: both views flipped together with p 0.5, then AUG."""
+
+    def __init__(self, samples):
+        self.samples = samples
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, i):
+        d, s, w = self.samples[i]
+        q, g = IMGS[OFF[0] + d], IMGS[OFF[1] + s]
+        if np.random.random() < 0.5:
+            q, g = q[:, ::-1], g[:, ::-1]
+        return AUG(image=np.ascontiguousarray(q))['image'], AUG(image=np.ascontiguousarray(g))['image'], np.float32(w)
+
+
+def seed_worker(_):
+    s = torch.initial_seed() % 2 ** 32
+    np.random.seed(s), random.seed(s)
+
+
+@torch.no_grad()
+def features(rows, pooled=False, bs=256):
+    """L2-normalised global descriptors (fp32) of cache rows, and the pooled SOEM tokens if asked; the val transform is
+    the cached resize plus normalisation."""
+    was, fs, ps = net.training, [], []
+    net.eval()
+    for i in range(0, len(rows), bs):
+        x = torch.from_numpy(np.stack([IMGS[r] for r in rows[i:i + bs]])).to(DEV).permute(0, 3, 1, 2).float()
+        with torch.autocast('cuda', dtype=torch.float16):
+            out = net((x / 255 - MEAN[0]) / STD[0], pooled)
+        f, p = out if pooled else (out, None)
+        fs.append(F.normalize(f.float(), dim=-1))
+        ps.append(p)
+    net.train(was)
+    return (torch.cat(fs), torch.cat(ps)) if pooled else torch.cat(fs)
+
+
+def train_epoch(samples, opt, sched, scaler, lam):
+    net.train()
+    dl = torch.utils.data.DataLoader(Pairs(samples), batch_size=BATCH, num_workers=WORKERS, pin_memory=True,
+                                     worker_init_fn=seed_worker)
+    t, acc, preds, ys = time.time(), np.zeros(2), [], []
+    for step, (q, g, w) in enumerate(dl, 1):
+        b = len(q)
+        with torch.autocast('cuda', dtype=torch.float16):
+            f, p = net(torch.cat([q, g]).to(DEV, non_blocking=True))
+            l_nce = winfonce(f[:b].float(), f[b:].float(), model.logit_scale.exp(), w.to(DEV))
+            pi, pj, y = soem_pairs(b, DEV)
+            pred = model.head(p[:b][pi], p[b:][pj]).float()
+            wt = 0.25 + 0.75 * y
+            l_soem = (wt * F.smooth_l1_loss(pred, y, reduction='none')).sum() / wt.sum()
+            loss = l_nce + lam * l_soem
+        scaler.scale(loss).backward()
+        scaler.unscale_(opt)
+        torch.nn.utils.clip_grad_value_(model.parameters(), CLIP)
+        scaler.step(opt)
+        scaler.update()
+        opt.zero_grad(set_to_none=True)
+        sched.step()
+        acc += (l_nce.item(), l_soem.item())
+        preds.append(pred.detach().cpu())
+        ys.append(y.cpu())
+        if step % 500 == 0:
+            print(f'  step {step}/{len(dl)}: {(time.time() - t) / step:.2f} s/step, loss {acc[0] / step:.3f} + {acc[1] / step:.4f}',
+                  flush=True)
+    n = max(1, len(samples) // BATCH)
+    r = np.corrcoef(torch.cat(preds).numpy(), torch.cat(ys).numpy())[0, 1] if preds else np.nan
+    return dict(pairs=len(samples), steps=len(samples) // BATCH, loss_nce=acc[0] / n, loss_soem=acc[1] / n, soem_r=r,
+                lr=sched.get_last_lr()[0], seconds=time.time() - t)
+
+
+def schedule(opt, epochs):
+    """get_cosine_schedule_with_warmup (transformers) over len(PAIRS) / BATCH steps per epoch, warm-up 0.1 epoch."""
+    per = math.ceil(len(PAIRS) / BATCH)
+    total, warm = per * epochs, per * WARMUP
+    return torch.optim.lr_scheduler.LambdaLR(opt, lambda t: t / max(1, warm) if t < warm else
+                                             max(0.0, 0.5 * (1 + math.cos(math.pi * (t - warm) / max(1, total - warm)))))
+
+
+def dcm(e):
+    """Batches of stage-2 epoch e: DCM affinity (1 - alpha) cos d_norm + alpha cos (diagonal 0), Algorithm 1, pairs
+    ordered by clique, then MES."""
+    a = float(np.clip((e - 1) / (EPOCHS[1] - 1), 0, 1)) if EPOCHS[1] > 1 else 1.0
+    f = features(OFF[1] + np.arange(NS))
+    C = (f @ f.T).cpu().numpy()
+    np.fill_diagonal(C, 0)
+    C *= (1 - a) * DNORM + a
+    t = time.time()
+    order = clique_order(cliques(C), PAIRS)
+    print(f'  DCM alpha {a:.2f}: cliques and order in {time.time() - t:.0f} s', flush=True)
+    return mes(order, D2S, S2D), a
+
+
+def save(stage, epoch, opt, sched, scaler):
+    torch.save({'stage': stage, 'epoch': epoch, 'pairs': (D_PROXY, N_NEIGH), 'model': model.state_dict(), 'opt': opt.state_dict(),
+                'sched': sched.state_dict(), 'scaler': scaler.state_dict(), 'log': LOG,
+                'rng': (random.getstate(), np.random.get_state(), torch.get_rng_state(), torch.cuda.get_rng_state_all())},
+               f'{OUT}/ckpt.tmp')
+    os.replace(f'{OUT}/ckpt.tmp', f'{OUT}/ckpt.pt')
+
+
+# resume: weights of a finished run (evaluation only) or the checkpoint of an earlier session, attached as Input
+WF = sorted(glob.glob(f'{INPUT}/**/hsd/weights_final.pt', recursive=True))
+CK = sorted(glob.glob(f'{INPUT}/**/hsd/ckpt.pt', recursive=True))
+ST, LOG, DONE, STOP, t_ep = None, [], False, False, 0.0
+if WF:
+    model.load_state_dict(torch.load(WF[0], map_location='cpu'))
+    DONE = True
+    print(f'trained weights attached ({WF[0]}): evaluation only')
+elif CK:
+    ST = max((torch.load(c, map_location='cpu', weights_only=False) for c in CK), key=lambda s: (s['stage'], s['epoch']))
+    assert tuple(ST.get('pairs', (80.0, 5))) == (D_PROXY, N_NEIGH), f"checkpoint trained with D, neighbours = {ST.get('pairs', (80.0, 5))}"
+    model.load_state_dict(ST['model'])
+    LOG = ST['log']
+    random.setstate(ST['rng'][0]), np.random.set_state(ST['rng'][1]), torch.set_rng_state(ST['rng'][2])
+    torch.cuda.set_rng_state_all(ST['rng'][3])
+    print(f"resuming after stage {ST['stage']} epoch {ST['epoch']}")
+
+for stage in (1, 2):
+    if DONE or STOP or (ST and stage < ST['stage']):
+        continue
+    for p in model.backbone.parameters():
+        p.requires_grad = stage == 2
+    head = list(model.head.parameters())
+    rest = [p for n, p in model.named_parameters() if p.requires_grad and not n.startswith('head.')]  # stage 1: logit_scale
+    opt = torch.optim.AdamW([{'params': rest, 'lr': LR, 'weight_decay': WD},
+                             {'params': head, 'lr': LR_HEAD[stage - 1], 'weight_decay': WD}])
+    sched = schedule(opt, EPOCHS[stage - 1])
+    scaler = torch.amp.GradScaler('cuda', init_scale=2.0 ** 10)
+    e0 = 0
+    if ST and stage == ST['stage']:
+        opt.load_state_dict(ST['opt']), sched.load_state_dict(ST['sched']), scaler.load_state_dict(ST['scaler'])
+        e0 = ST['epoch']
+    for e in range(e0 + 1, EPOCHS[stage - 1] + 1):
+        # at least one epoch per session; the next one must end before LIMIT_S (first stage-2 epoch: 3 x a stage-1 one)
+        est = max([r['epoch seconds'] for r in LOG if r['stage'] == stage], default=3 * t_ep)
+        if t_ep and time.time() - T0 + 1.15 * est > LIMIT_S:
+            STOP = True
+            break
+        t = time.time()
+        samples, a = (mes(random.sample(PAIRS, len(PAIRS)), D2S, S2D), None) if stage == 1 else dcm(e)
+        LOG.append({'stage': stage, 'epoch': e, 'alpha': a, **train_epoch(samples, opt, sched, scaler, LAMBDA[stage - 1])})
+        t_ep = LOG[-1]['epoch seconds'] = time.time() - t
+        print({k: float(round(v, 4)) if isinstance(v, float) else v for k, v in LOG[-1].items()}, flush=True)
+        save(stage, e, opt, sched, scaler)
+if not DONE:
+    DONE = not STOP
+    if DONE:
+        torch.save(model.state_dict(), f'{OUT}/weights_final.pt')
+        if os.path.exists(f'{OUT}/ckpt.pt'):
+            os.remove(f'{OUT}/ckpt.pt')  # 0.9 GB; the weights are enough to evaluate again
+if LOG:  # an evaluation-only run has none
+    pd.DataFrame(LOG).to_csv(f'{OUT}/train_log.csv', index=False)
+if not DONE:
+    print(f'STOPPED by the time guard after {(time.time() - T0) / 3600:.1f} h, at stage {LOG[-1]["stage"]} epoch '
+          f'{LOG[-1]["epoch"]}: add this version\'s output as an Input and Save & Run All again to continue')
+'''),
+('markdown', r'''
+## 4. Đánh giá: hai giao thức, xếp lại SOEM, so cặp
+
+- Descriptor của 2331 query và 18 198 ảnh gallery; điểm cosine. Top-10 theo điểm global trên toàn gallery; SOEM chấm 10 cặp của mỗi query; trộn như `dualsoft_rerank` với $\gamma=0{,}95$.
+- **Giao thức gốc**: xếp hạng trên cả 18 198 ảnh; R@K và AP như `evaluate_gpu.py` / `compute_mAP`; SDM@K của DenseUAV ($e^{-5000\,d}$, $d$ tính bằng độ); MA@20 là tỉ lệ query có địa điểm top-1 cách địa điểm đúng không quá 20 m.
+- **Giao thức của tác giả**: như trên nhưng bỏ 14 172 ảnh của 2256 địa điểm không có query khỏi mọi xếp hạng; SDM@K theo `compute_distance_metrics` của họ ($e^{-0{,}05\,d}$, $d$ haversine tính bằng mét).
+- So cặp R@1 theo giao thức gốc (McNemar chính xác): xếp lại so với không xếp lại; và mỗi dòng `...: place` của mọi `per_query.csv` được gắn mà có đúng 2331 query và cột `true place` trùng với notebook này.
+- `SOEM` trong bảng chẩn đoán: điểm $\hat y$ trung bình của ứng viên đúng và sai trong top-10, và AUC phân biệt hai nhóm.
+'''),
+('code', r'''
+if not DONE:
+    print('training not finished: nothing to evaluate in this session')
+else:
+    t = time.time()
+    rq, rg = OFF[2] + np.arange(Q), OFF[3] + np.arange(len(g_paths))
+    S = (features(rq) @ features(rg).T).cpu().numpy()  # (query, gallery image) cosine
+    TOP = np.argsort(S, 1)[:, ::-1][:, :TOP_K].copy()   # np.argsort(score)[::-1][:K], as the authors
+    R = np.zeros((Q, TOP_K), np.float32)                # SOEM scores of the top-K
+    for i in range(0, Q, 64):
+        qi = slice(i, min(i + 64, Q))
+        u, inv = np.unique(TOP[qi], return_inverse=True)
+        pq, pg = features(rq[qi], True)[1], features(rg[u], True)[1]
+        with torch.no_grad(), torch.autocast('cuda', dtype=torch.float16):
+            R[qi] = model.head(pq.repeat_interleave(TOP_K, 0), pg[torch.from_numpy(inv.reshape(-1)).to(DEV)]).float().view(-1, TOP_K).cpu().numpy()
+    print(f'features and SOEM scores in {time.time() - t:.0f} s')
+
+    def protocol(S, junk=None):
+        """R@1/5/10 and AP as evaluate/university.py (junk images dropped from every ranking), SDM@1/3, MA@20; also the
+        top-1 gallery image of each query. junk None: DenseUAV's own SDM; junk given: the authors' SDM."""
+        cmc, ap, top3 = np.zeros(S.shape[1]), 0.0, np.zeros((len(S), 3), int)
+        for i in range(len(S)):
+            index = np.argsort(S[i])[::-1]
+            if junk is not None:
+                index = index[~junk[index]]
+            good = np.flatnonzero(g_lab[index] == q_lab[i])
+            cmc[good[0]:] += 1
+            ap += np.mean([((j / r) if r else 1.0) / 2 + (j + 1) / (r + 1) / 2 for j, r in enumerate(good)])
+            top3[i] = index[:3]
+        P, T = g_lab[top3], q_lab[:, None]
+        m = np.exp(-5e3 * np.linalg.norm(ll[P] - ll[T], axis=-1)) if junk is None else np.exp(-0.05 * hav(ll[T], ll[P], EARTH_R))
+        sdm = lambda K: 100 * (m[:, :K] @ (1 - np.arange(K) / K)).mean() / (1 - np.arange(K) / K).sum()
+        out = {'R@1': 100 * cmc[0] / len(S), 'R@5': 100 * cmc[4] / len(S), 'R@10': 100 * cmc[9] / len(S),
+               'AP': 100 * ap / len(S), 'SDM@1': sdm(1), 'SDM@3': sdm(3)}
+        if junk is None:
+            out['MA@20'] = 100 * (np.linalg.norm(pos[P[:, 0]] - pos[q_lab], axis=1) <= 20).mean()
+        return out, top3[:, 0]
+
+    G0, G1 = 'global (block-9 GAP)', f'+ SOEM re-ranking (gamma {GAMMA}, K {TOP_K})'
+    SUM, PRED = {}, {}
+    for k, s in {G0: S, G1: rerank(S, TOP, R)}.items():
+        (mo, to), (ma, ta) = protocol(s), protocol(s, JUNK)
+        SUM[k] = {**{f'official {m}': v for m, v in mo.items()}, **{f'authors {m}': v for m, v in ma.items()}}
+        PRED[k], PRED[f'{k}, authors gallery'] = g_lab[to], g_lab[ta]
+    SUM['paper Table 2: w/o re-rank'] = {'authors R@1': 94.55, 'authors R@5': 99.53, 'authors SDM@1': 95.96, 'authors SDM@3': 90.05}
+    SUM['paper Table 2: + SOEM'] = {'authors R@1': 96.22, 'authors R@5': 99.61, 'authors SDM@1': 97.31, 'authors SDM@3': 93.57}
+    SUM = pd.DataFrame(SUM).T
+    SUM.to_csv(f'{OUT}/summary.csv')
+    pd.set_option('display.width', 250)
+    display(SUM.round(2))
+
+    hit = {k: v == q_lab for k, v in PRED.items()}
+    PAIR = [{'new': G1, 'ref': G0, 'R@1 ref': 100 * hit[G0].mean(), **dict(zip(('lost', 'gained', 'p'), mcnemar(hit[G1], hit[G0])))}]
+    rel = [os.path.relpath(p, ROOT) for p in q_paths]
+    for f in sorted(glob.glob(f'{INPUT}/**/per_query.csv', recursive=True)):
+        P = pd.read_csv(f)
+        if '/hsd/' in f.replace('\\', '/') or 'true place' not in P or len(P) != Q:
+            continue
+        P = P.set_index('query').reindex(rel)
+        if P['true place'].isna().any() or (P['true place'].to_numpy() != q_lab).any():
+            print(f'{f}: other queries or place indices, not paired')
+            continue
+        for c in [c for c in P if c.endswith(': place')]:
+            ref = P[c].to_numpy() == q_lab
+            for k in (G0, G1):
+                PAIR.append({'new': k, 'ref': f'{c[:-7]} ({os.path.relpath(f, INPUT)})', 'R@1 ref': 100 * ref.mean(),
+                             **dict(zip(('lost', 'gained', 'p'), mcnemar(hit[k], ref)))})
+    PAIR = pd.DataFrame(PAIR)
+    PAIR.insert(2, 'R@1 new', [100 * hit[k].mean() for k in PAIR.new])
+    PAIR.to_csv(f'{OUT}/paired.csv', index=False)
+    display(PAIR.round(4))
+
+    BYH = pd.DataFrame({k: 100 * pd.Series(v).groupby(q_h).mean() for k, v in hit.items()}).T.add_prefix('R@1 H')
+    BYH.to_csv(f'{OUT}/by_height.csv')
+    display(BYH.round(2))
+
+    GS = {}  # test-chosen: shown only to see how flat the choice is
+    for gam in (0.0, 0.5, 0.7, 0.8, 0.9, 0.95, 1.0):
+        s = rerank(S, TOP, R, 1 - gam)
+        GS[gam] = {'official R@1': 100 * (g_lab[s.argmax(1)] == q_lab).mean(),
+                   'authors R@1': 100 * (g_lab[np.where(JUNK, -np.inf, s).argmax(1)] == q_lab).mean()}
+    GS = pd.DataFrame(GS).T.rename_axis('gamma')
+    GS.to_csv(f'{OUT}/gamma_sweep.csv')
+    display(GS.round(2))
+
+    ok = g_lab[TOP] == q_lab[:, None]
+    if ok.any() and (~ok).any():
+        print(f'SOEM on the top-{TOP_K}: mean score {R[ok].mean():.3f} at the true place, {R[~ok].mean():.3f} elsewhere; '
+              f'AUC {mannwhitneyu(R[ok], R[~ok]).statistic / ok.sum() / (~ok).sum():.3f}; true place in the top-{TOP_K} '
+              f'for {100 * ok.any(1).mean():.2f} % of queries')
+    np.savez(f'{OUT}/top{TOP_K}.npz', top=TOP, s_global=np.take_along_axis(S, TOP, 1), s_soem=R)
+    PQ = pd.DataFrame({'query': rel, 'height': q_h, 'true place': q_lab,
+                       **{f'HSD {k}: place': v for k, v in PRED.items()},
+                       **{f'HSD {k}: err (m)': np.linalg.norm(pos[v] - pos[q_lab], axis=1) for k, v in PRED.items()}})
+    PQ.to_csv(f'{OUT}/per_query.csv', index=False)
+print(f'{(time.time() - T0) / 3600:.2f} h in this session;', sorted(os.listdir(OUT)))
+'''),
+('markdown', r'''
+## 5. Đọc kết quả (viết trước khi chạy, chưa có số)
+
+| Kết quả | Kết luận |
+|---|---|
+| Giao thức của tác giả: R@1 sau SOEM cách $96{,}22$ không quá 2 điểm, trước SOEM cách $94{,}55$ không quá 2 điểm | Tái lập được Bảng 2 với một seed (hai seed của dự án trên DenseUAV lệch nhau khoảng 1 điểm). |
+| Giao thức của tác giả thấp hơn thế | Chưa tái lập. Nghi trước tiên hai chỗ notebook theo văn bản thay vì mã ($D$, số lân cận; toạ độ `_old.tif` trong DCM), rồi tăng cường sau `Resize`. |
+| R@1 theo giao thức của tác giả cao hơn theo giao thức gốc nhiều điểm | Một phần của $96{,}22$ đến từ việc bỏ 2256 địa điểm nhiễu khỏi gallery. Bảng 2 của bài báo đặt số này cạnh các phương pháp (CEUSP $89{,}45$, DenseUAV $83{,}01$) đánh giá theo giao thức gốc, tức không cùng thước đo. |
+| Giao thức gốc: sau SOEM hơn $W^+$ vote + dense ($95{,}50$) với $p<0{,}05$ (cần `per_query.csv` của `wplus_denseuav.ipynb`) | Công thức của bài báo vượt hướng Feature 1 của dự án trên cùng query và cùng gallery. |
+| Giao thức gốc: không khác $W^+$ ($p\ge0{,}05$) | Hai hướng ngang nhau trên DenseUAV; $W^+$ không cần học lại backbone (chỉ dùng checkpoint ViT-B có sẵn), còn công thức này cần 14 đến 18 giờ T4. |
+| Giao thức gốc: thấp hơn $W^+$ với $p<0{,}05$ | $W^+$ của dự án tốt hơn công thức của bài báo khi đo đúng giao thức DenseUAV. |
+| SOEM hơn global với $p<0{,}05$ | Xếp lại bằng chồng lấp có tác dụng trên DenseUAV, như bài báo báo (+1,67). |
+| SOEM không hơn global | Với nhãn ma trận đơn vị (mã gốc), SOEM học "cùng cặp hay không" chứ không học mức chồng lấp; xem AUC ở dòng chẩn đoán. |
+| Quét $\gamma$: giá trị tốt nhất xa $0{,}95$ | Chỉ để tham khảo: chọn trên tập test. Số báo cáo vẫn là $\gamma=0{,}95$. |
+
+**Giới hạn.** Một seed; một lần học. Hai chỗ theo văn bản thay vì mã và tăng cường sau `Resize` (bảng ở đầu). Hai T4 với `DataParallel` thay cho một RTX 4090; mất mát vẫn tính trên cả batch. Không chạy GTA-UAV (không có trên Kaggle) nên không kiểm được các bảng ablation (lớp, DCM, pooling). DenseUAV không có IoU thật nên SOEM chỉ học theo proxy (ở đây: ma trận đơn vị, như mã gốc).
+'''),
+]
+
+
+# ------------------------------------------------------------------ stage 1 chosen on a validation split of the training places
+TANG1 = [
+('markdown', r'''
+# Chọn tầng 1 trên tập kiểm định tách từ tập train (Kaggle GPU T4 ×2)
+
+**Vì sao.** Tầng 1 của đồ án (`vitb_global`, ViT-B Global, seed 666, D4 + DBA năm: $90{,}26\%$ R@1) được chọn trong 34 lần huấn luyện của đợt 2 bằng R@1 trên chính tập test, vì DenseUAV không có tập kiểm định. Notebook này làm lại đúng phép chọn đó mà không nhìn test:
+
+1. **Tách tập kiểm định từ train**, luật viết trước: "campus" là thành phần liên thông của đồ thị nối các vị trí train cách nhau không quá 200 m (định nghĩa của báo cáo). Lấy nguyên campus theo thứ tự ngẫu nhiên `default_rng(0)` cho đến khi có 15 đến 25 % số vị trí train. Nếu một campus quá lớn nên không đạt, dùng ô lưới 1 km thay cho campus, và bỏ khỏi tập huấn luyện mọi vị trí cách vị trí kiểm định không quá 200 m. Tập kiểm định vì vậy là một vùng mới, như tập test.
+2. **Huấn luyện lại bốn cấu hình baseline của đợt D** (Bảng `tab:basecmp`) trên phần còn lại, đúng lệnh và tham số của `baselin07` (CE + HardMining, bs 16, 120 epoch, ảnh UAV cache cạnh ngắn 512 px): `global` (ViT-S, lr 0,003), `global_lr01` (ViT-S, lr 0,01), `lpn` (ViT-S LPN 2 vòng, lr 0,01), `vitb_global` (ViT-B, lr 0,003). Các lần chạy cải tiến CT1 đến CT3 của đợt D (vòng tròn, DSS, color jitter) là thí nghiệm, không phải ứng viên tầng 1, nên không chạy lại.
+3. **Chấm trên tập kiểm định**: truy vấn là 3 ảnh UAV của mỗi vị trí kiểm định, gallery là ảnh vệ tinh của mọi vị trí train (vị trí đã học đóng vai nhiễu, như 2256 vị trí train trong gallery test). Bốn giao thức lúc test: lật ảnh (repo), lật + DBA năm, D4, D4 + DBA năm.
+4. **Chọn, viết trước khi chạy:** cấu hình có R@1 kiểm định cao nhất với giao thức đã cố định từ đợt A đến C (D4 + DBA năm); nếu hoà, cấu hình ViT-S (rẻ hơn) thắng, tức hoà thì bất lợi cho lựa chọn hiện tại. McNemar chính xác giữa cấu hình được chọn và hạng nhì, trên tập kiểm định.
+5. **Rồi mới chấm test**, một lần: cấu hình được chọn (huấn luyện trên phần còn lại) là con số trung thực của cả quy trình. Ba cấu hình còn lại và checkpoint `vitb_global` gốc (gắn vào, huấn luyện trên toàn bộ train, mong đợi $88{,}37$ lật ảnh và $90{,}26$ D4 + DBA năm) cũng được chấm để đối chiếu, không dùng để chọn.
+
+**Đọc kết quả (viết trước khi chạy, chưa có số):**
+
+| Kết quả | Ghi vào báo cáo |
+|---|---|
+| Tập kiểm định chọn `vitb_global`, hơn hạng nhì với $p<0{,}05$ | Cấu hình của tầng 1 chọn được mà không cần test. Giữ $90{,}26\%$, sửa câu ở `sec:tang1`: "cấu hình chọn trên tập kiểm định tách từ train; chỉ checkpoint là lần chạy duy nhất của cấu hình đó". Báo thêm R@1 test của mô hình chọn trên tập kiểm định (huấn luyện trên phần còn lại). |
+| Chọn `vitb_global` nhưng $p\ge0{,}05$ | Như trên, nhưng ghi lựa chọn trên tập kiểm định chưa tách được khỏi hạng nhì. |
+| Chọn cấu hình khác | Tầng 1 không phải cấu hình chọn trên tập kiểm định. Con số trung thực là R@1 test của cấu hình được chọn; $90{,}26\%$ giữ ghi chú "chọn trên test". |
+| Với cấu hình được chọn, giao thức tốt nhất trên tập kiểm định không phải D4 + DBA năm | Ghi lại (trên test, ViT-B lật + DBA năm $91{,}33$ hơn D4 + DBA năm $90{,}65$ ở đợt D); không đổi giao thức của tầng 1, vì giao thức đã cố định trước. |
+
+**Settings:** Accelerator `GPU T4 x2`, Internet `On`. Input: dataset `netvoych1k/denseuav`; tuỳ chọn model `mutilationnqk/vitb-global` (`net_119.pth` + `opts.yaml`) để có dòng đối chiếu. *Save & Run All*. Ước tính (suy từ 221 phút mỗi lần chạy ViT-B của `baseline10`, chưa đo): 4 lần chạy, hai lần song song, khoảng 6 h, rồi chấm khoảng 30 phút. Huấn luyện bị dừng ở `DEADLINE_H` = 10 h; repo chỉ lưu checkpoint ở epoch 110 đến 119, nên lần chạy bị dừng phải chạy lại từ đầu: gắn output của chính notebook này vào phiên sau, lần chạy nào đã có `net_119.pth` không bị huấn luyện lại.
+
+**Output** trong `/kaggle/working/tang1_val/`: `split.csv` (vị trí train, vai trò `fit` / `val` / `buffer`), `val.csv` (R@1 kiểm định, 4 cấu hình × 4 giao thức), `test.csv`, `hits.npz` (đúng/sai từng truy vấn, kiểm định và test). Checkpoint ở `/kaggle/working/DenseUAV/checkpoints/fit_*/`.
+'''),
+('code', r'''
+import glob, os, queue, shutil, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
+from multiprocessing.pool import ThreadPool
+from types import SimpleNamespace
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn.functional as F
+import yaml
+from PIL import Image
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial import cKDTree
+from scipy.stats import binomtest
+
+INPUT = os.environ.get('INPUT', '/kaggle/input')
+ROOT = os.environ.get('DENSEUAV_ROOT') or os.path.dirname(glob.glob(f'{INPUT}/**/Dense_GPS_ALL.txt', recursive=True)[0])
+WORK = os.environ.get('WORK', '/kaggle/working')
+REPO, DATA, LOGS, OUT = f'{WORK}/DenseUAV', f'{WORK}/cache', f'{WORK}/logs', f'{WORK}/tang1_val'
+CK = f'{REPO}/checkpoints'
+FAKE = 'DENSEUAV_ROOT' in os.environ  # dry run on a fake DenseUAV: no pip, no dataset size checks
+DEVS = [torch.device(f'cuda:{i}') for i in range(torch.cuda.device_count())]  # Kaggle T4 x2: cuda:0, cuda:1
+assert DEVS, 'no GPU'
+DEV = DEVS[0]
+if not os.path.exists(REPO):
+    subprocess.run(['git', 'clone', '-q', 'https://github.com/Dmmm1997/DenseUAV.git', REPO], check=True)
+    subprocess.run(['git', '-C', REPO, 'checkout', '-q', 'b8de187'], check=True)
+# only the repo's missing packages, --no-deps: `pip install -r requirments.txt` reinstalled torch on the Python 3.13
+# image and broke torchvision ('operator torchvision::nms does not exist', 2026-12-17)
+MISSING_PKGS = [pip for mod, pip in (('timm', 'timm'), ('einops', 'einops'), ('thop', 'thop'),
+                                     ('pytorch_metric_learning', 'pytorch-metric-learning'))
+                if __import__('importlib').util.find_spec(mod) is None]
+if MISSING_PKGS:
+    subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '--no-deps', *MISSING_PKGS], check=True)
+    __import__('importlib').invalidate_caches()  # make the fresh install importable in this process
+import torchvision  # fails here, not deep inside the repo, if torch and torchvision do not match
+print('torch', torch.__version__, '| torchvision', torchvision.__version__, '| installed', MISSING_PKGS or 'nothing')
+
+
+def patch(path, old, new):
+    # Replace every `old` by `new` in a repo file; running the cell again is a no-op.
+    s = open(path, encoding='utf-8').read()
+    if new not in s:
+        assert old in s, (path, old)
+        open(path, 'w', encoding='utf-8').write(s.replace(old, new))
+
+
+patch(f'{REPO}/models/Backbone/cvt.py', 'timm.models.layers', 'timm.layers')  # timm 1.x
+patch(f'{REPO}/train.py', '    set_seed(666)', "    set_seed(int(__import__('os').environ.get('SEED', 666)))")  # as baselin07
+for p in ('datasets', 'losses', 'optimizers', 'tool'):  # regular packages, or `datasets` resolves to HuggingFace's
+    open(f'{REPO}/{p}/__init__.py', 'a').close()
+sys.path.insert(0, REPO)
+from models.taskflow import make_model
+
+for d in (CK, LOGS, OUT):
+    os.makedirs(d, exist_ok=True)
+print(ROOT, '|', len(DEVS), 'GPU |', os.cpu_count(), 'vCPUs | torch', torch.__version__)
+'''),
+('markdown', r'''
+## 1. Tách tập kiểm định từ các vị trí train
+Luật ở đầu notebook, cố định trước khi chạy. Không dùng ảnh hay nhãn của tập test. Vị trí `buffer` (cách vị trí kiểm định không quá 200 m) không được huấn luyện và không làm truy vấn; với luật campus thì không có vị trí nào như vậy.
+'''),
+('code', r'''
+EARTH_R = 6378137.0  # same radius as evaluateDistance.latlog2meter
+NG = 6  # satellite images per place
+LINK_M = 200.0  # campus = connected component of places within 200 m (the report's definition)
+VAL_FRAC = (0.15, 0.25)  # share of the training places that goes to validation, fixed in advance
+
+
+def load_gps(root):
+    # class folder name -> (lon, lat), parsed the same way as evaluateDistance.py.
+    gps = {}
+    for line in open(f'{root}/Dense_GPS_ALL.txt'):
+        p = line.split(' ')
+        gps[p[0].split('/')[-2]] = (float(p[1].split('E')[-1]), float(p[2].split('N')[-1]))
+    return gps
+
+
+def pick_groups(groups, seed=0):
+    # Whole groups in a seeded random order: a group is taken while the total stays <= VAL_FRAC[1];
+    # stop once it reaches VAL_FRAC[0]. None if no such set is reached.
+    n, take, tot = len(groups), [], 0
+    for g in np.random.default_rng(seed).permutation(groups.max() + 1):
+        k = int((groups == g).sum())
+        if tot + k <= VAL_FRAC[1] * n:
+            take.append(g)
+            tot += k
+        if tot >= VAL_FRAC[0] * n:
+            return np.isin(groups, take)
+    return None
+
+
+gps = load_gps(ROOT)
+train_names = sorted(os.listdir(f'{ROOT}/train/satellite'))
+assert train_names == sorted(os.listdir(f'{ROOT}/train/drone'))
+if not FAKE:
+    assert len(train_names) == 2256
+lon0, lat0 = np.mean([gps[n] for n in train_names], 0)
+xy = np.radians(np.array([gps[n] for n in train_names]) - [lon0, lat0]) * [np.cos(np.radians(lat0)), 1] * EARTH_R
+
+pairs = cKDTree(xy).query_pairs(LINK_M, output_type='ndarray')
+n_camp, camp = connected_components(coo_matrix((np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])), shape=(len(xy),) * 2),
+                                    directed=False)
+is_val, RULE = pick_groups(camp), f'campus ({n_camp} campuses, links <= {LINK_M:.0f} m)'
+if is_val is None:  # one campus holds too many places: 1 km blocks instead
+    blocks = np.unique(np.floor(xy / 1000).astype(int), axis=0, return_inverse=True)[1].ravel()
+    is_val, RULE = pick_groups(blocks), '1 km blocks'
+assert is_val is not None, 'no validation set within VAL_FRAC'
+is_fit = ~is_val & (cKDTree(xy[is_val]).query(xy)[0] > LINK_M)  # buffer: nothing trained within 200 m of validation
+role = np.where(is_val, 'val', np.where(is_fit, 'fit', 'buffer'))
+pd.DataFrame({'place': train_names, 'role': role, 'campus': camp, 'east_m': xy[:, 0], 'north_m': xy[:, 1]}).to_csv(
+    f'{OUT}/split.csv', index=False)
+print(f'rule: {RULE}; places fit {is_fit.sum()}, val {is_val.sum()} ({100 * is_val.mean():.1f} %), '
+      f'buffer {(role == "buffer").sum()}; campus sizes {sorted(np.bincount(camp).tolist(), reverse=True)}')
+'''),
+('markdown', r'''
+## 2. Huấn luyện bốn cấu hình trên phần `fit`
+Ảnh UAV của các vị trí `fit` được cache một lần ở cạnh ngắn 512 px như `baselin07`/`baseline10`; ảnh vệ tinh link nguyên trạng. Lệnh là `train.py` của repo với `BASE` của `baselin07` và đúng một thay đổi mỗi cấu hình. Mỗi GPU một lần chạy; ViT-B chạy trước vì lâu nhất. Log ở `/kaggle/working/logs/fit_<tên>.log`.
+'''),
+('code', r'''
+def link(src, dst):
+    if not os.path.lexists(dst):
+        try:
+            os.symlink(src, dst)
+        except OSError:  # no symlink rights (Windows): copy instead
+            shutil.copytree(src, dst)
+
+
+def shrink(job, short=512):
+    src, dst = job
+    if os.path.exists(dst):
+        return
+    im = Image.open(src)
+    im.draft('RGB', (im.width * short // min(im.size), im.height * short // min(im.size)))  # JPEG: decode at 1/2 scale
+    im = im.convert('RGB')
+    r = short / min(im.size)
+    if r < 1:
+        im = im.resize((round(im.width * r), round(im.height * r)), Image.BICUBIC)
+    im.save(dst, 'JPEG', quality=95)
+
+
+IMG = ('.jpg', '.jpeg', '.png', '.tif')
+fit_names = [n for n, f in zip(train_names, is_fit) if f]
+t, jobs = time.time(), []
+for c in fit_names:
+    os.makedirs(f'{DATA}/fit/drone/{c}', exist_ok=True)
+    os.makedirs(f'{DATA}/fit/satellite', exist_ok=True)
+    link(f'{ROOT}/train/satellite/{c}', f'{DATA}/fit/satellite/{c}')
+    jobs += [(f'{ROOT}/train/drone/{c}/{f}', f'{DATA}/fit/drone/{c}/{f}') for f in os.listdir(f'{ROOT}/train/drone/{c}')
+             if f.lower().endswith(IMG)]
+with ThreadPool(os.cpu_count()) as pool:
+    pool.map(shrink, jobs, chunksize=32)
+assert sorted(os.listdir(f'{DATA}/fit/drone')) == sorted(os.listdir(f'{DATA}/fit/satellite')) == fit_names
+print(f'{len(fit_names)} fit places, {len(jobs)} drone images cached in {time.time() - t:.0f} s')
+
+BASE = dict(gpu_ids='0', num_worker=int(os.environ.get('TANG1_WORKERS', max(2, os.cpu_count() // 2))), lr=0.003,
+            batchsize=16, sample_num=1, block=1, num_bottleneck=512, backbone='ViTS-224', head='SingleBranch',
+            head_pool='global', cls_loss='CELoss', feature_loss='HardMiningTripletLoss', kl_loss='no', h=224, w=224,
+            load_from='no', ra='satellite', re='satellite', cj='no', rr='uav')  # BASE of baselin07
+RUNS = {  # the four baseline rows of round D (tab:basecmp), longest first
+    'vitb_global': {'backbone': 'ViTB-224'},
+    'global_lr01': {'lr': 0.01},
+    'lpn': {'head': 'LPN', 'block': 2, 'lr': 0.01},
+    'global': {},
+}
+DEADLINE_H = float(os.environ.get('TANG1_DEADLINE_H', 10.0))  # from the start of this cell; Kaggle stops at 12 h
+T0 = time.time()
+GPUS = queue.Queue()
+for i in range(len(DEVS)):
+    GPUS.put(i)
+
+
+def ckpt(run):
+    # net_119.pth of fit_<run>: attached from an earlier session, or trained here.
+    p = sorted(glob.glob(f'{INPUT}/**/fit_{run}/net_119.pth', recursive=True)) + glob.glob(f'{CK}/fit_{run}/net_119.pth')
+    return p[0] if p else None
+
+
+def train(run):
+    if ckpt(run):
+        return f'fit_{run}: done earlier ({ckpt(run)})'
+    gpu, t, log = GPUS.get(), time.time(), f'{LOGS}/fit_{run}.log'
+    cmd = [sys.executable, 'train.py', '--name', f'fit_{run}', '--data_dir', f'{DATA}/fit',
+           *[x for k, v in {**BASE, **RUNS[run]}.items() for x in (f'--{k}', str(v))]]
+    try:
+        with open(log, 'w') as f:
+            subprocess.run(cmd, cwd=REPO, env={**os.environ, 'CUDA_VISIBLE_DEVICES': str(gpu), 'SEED': '666'},
+                           stdout=f, stderr=subprocess.STDOUT, check=True, timeout=3600 * DEADLINE_H - (time.time() - T0))
+        return f'fit_{run}: ok on GPU {gpu} in {(time.time() - t) / 60:.0f} min'
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+        return f'fit_{run}: {type(e).__name__}, end of {log}:\n' + ''.join(open(log).readlines()[-15:])
+    finally:
+        GPUS.put(gpu)
+
+
+with ThreadPoolExecutor(len(DEVS)) as ex:  # one run per GPU at a time
+    for r in ex.map(train, RUNS):
+        print(f'[{(time.time() - T0) / 3600:.2f} h] {r}', flush=True)
+MISSING = [r for r in RUNS if not ckpt(r)]
+assert not MISSING, f'not trained yet: {MISSING}; attach this notebook output and run again'
+for r in RUNS:  # every checkpoint has the configuration it claims
+    opt = yaml.safe_load(open(f'{os.path.dirname(ckpt(r))}/opts.yaml'))
+    assert all(str(opt[k]) == str(v) for k, v in {**BASE, **RUNS[r]}.items() if k not in ('gpu_ids', 'num_worker')), r
+'''),
+('markdown', r'''
+## 3. Chấm trên tập kiểm định và chọn
+Đặc trưng như `test.py`/`baseline10`: cả ảnh ép về 224×224; lật = tổng đặc trưng của ảnh và ảnh lật; D4 = tổng 8 phép quay/lật cho cả truy vấn và gallery; DBA năm thay đặc trưng mỗi ảnh vệ tinh bằng trung bình (chuẩn hoá) của 2 ảnh cùng vị trí, cùng tỉ lệ, khác năm. Điểm của một vị trí là điểm cao nhất trong 6 ảnh vệ tinh của nó.
+'''),
+('code', r'''
+IN_MEAN = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
+IN_STD = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
+PROTOCOLS = ['flip', 'flip + DBA years', 'D4', 'D4 + DBA years']
+FINAL = 'D4 + DBA years'  # the stage-1 protocol, fixed in rounds A-C
+norm = lambda f: F.normalize(F.normalize(f, dim=1).flatten(1), dim=1)  # per part as test.py, then the whole vector
+
+
+@torch.no_grad()
+def run(fn, X, bs, dev=None):
+    # fn over X on one device in batches of exactly bs (the last one padded), results on the CPU.
+    out = []
+    for i in range(0, len(X), bs):
+        x = X[i:i + bs]
+        n = len(x)
+        if n < bs:
+            x = torch.cat([x, x[:1].expand(bs - n, *x.shape[1:])])
+        out.append(fn(x.to(dev or DEV)).cpu()[:n])
+    return torch.cat(out)
+
+
+def run2(fn, X, bs):
+    # run() with X split over all GPUs, one thread per GPU; fn picks its model from x.device.
+    parts = [i for i in np.array_split(np.arange(len(X)), len(DEVS)) if len(i)]
+    with ThreadPool(len(parts)) as pool:
+        return torch.cat(pool.starmap(lambda d, i: run(fn, X[i[0]:i[-1] + 1], bs, d), zip(DEVS, parts)))
+
+
+def load_full(p):
+    # test.py: Resize((224, 224)) of the whole image (the 4:3 drone image is squashed, not cropped).
+    im = Image.open(p)
+    im.draft('RGB', (224, 224))
+    return np.asarray(im.convert('RGB').resize((224, 224), Image.BICUBIC))
+
+
+def load_all(paths):
+    with ThreadPool(os.cpu_count()) as pool:  # PIL releases the GIL while decoding
+        return torch.from_numpy(np.stack(pool.map(load_full, paths))).permute(0, 3, 1, 2)
+
+
+def images(view):
+    # Sorted image paths of a view and their class folder names (sorted = grouped by class).
+    paths = sorted(p for p in glob.glob(f'{ROOT}/{view}/*/*') if p.lower().endswith(IMG))
+    return paths, [os.path.basename(os.path.dirname(p)) for p in paths]
+
+
+def gallery(view):
+    # Satellite paths, place names, place label per image and DBA-year group per image.
+    paths, cls = images(view)
+    names = sorted(set(cls))
+    lab = np.searchsorted(names, cls)
+    assert (np.bincount(lab) == NG).all() and (np.diff(lab) >= 0).all()
+    scale = [os.path.basename(p).split('.')[0].replace('_old', '') for p in paths]  # H80_old.tif -> H80
+    return paths, names, lab, np.unique([f'{l}_{s}' for l, s in zip(lab, scale)], return_inverse=True)[1].ravel()
+
+
+def predict(path, XQ, XG, year):
+    # Predicted place per query under the four protocols.
+    opt = yaml.safe_load(open(f'{os.path.dirname(path)}/opts.yaml'))
+    model = make_model(SimpleNamespace(**opt))
+    model.load_state_dict(torch.load(path, map_location='cpu'))
+    nets = {d: (model if d == DEV else __import__('copy').deepcopy(model)).to(d).eval() for d in DEVS}
+
+    def feats(x):
+        # (bs, 3, 224, 224) uint8 -> (bs, 2, d): summed over [identity, flip] (test.py) and over all 8 D4 views.
+        d = x.device
+        x = (x.float() / 255 - IN_MEAN.to(d)) / IN_STD.to(d)
+        acc, out = 0, []
+        for j, (k, fl) in enumerate([(k, fl) for k in range(4) for fl in (False, True)]):
+            with torch.autocast('cuda', torch.float16):
+                acc = acc + nets[d](torch.rot90(x.flip(3) if fl else x, k, (2, 3)), None)[0][1].float()
+            if j in (1, 7):
+                out.append(norm(acc))
+        return torch.stack(out, 1)
+
+    fq, fg = run2(feats, XQ, 64).numpy(), run2(feats, XG, 64).numpy()
+    nets.clear()
+    torch.cuda.empty_cache()
+    pred = {}
+    for j, tta in enumerate(('flip', 'D4')):
+        dba = np.zeros((year.max() + 1, fg.shape[2]), np.float32)
+        np.add.at(dba, year, fg[:, j])
+        dba /= np.linalg.norm(dba, axis=1, keepdims=True)
+        for name, G in ((tta, fg[:, j]), (f'{tta} + DBA years', dba[year])):
+            pred[name] = (fq[:, j] @ G.T).reshape(len(fq), -1, NG).max(2).argmax(1)
+    return pred
+
+
+def mcnemar(new, ref):
+    # Exact McNemar: (lost, gained, two-sided p) of per-query top-1 hits new against ref.
+    b, c = int((ref & ~new).sum()), int((~ref & new).sum())
+    return b, c, binomtest(c, b + c).pvalue if b + c else 1.0
+
+
+val_names = set(n for n, v in zip(train_names, is_val) if v)
+vq_paths, vq_cls = images('train/drone')
+keep = [i for i, c in enumerate(vq_cls) if c in val_names]
+vq_paths, vq_cls = [vq_paths[i] for i in keep], [vq_cls[i] for i in keep]
+vg_paths, vg_names, vg_lab, vg_year = gallery('train/satellite')
+vq_lab = np.searchsorted(vg_names, vq_cls)
+t = time.time()
+XQ, XG = load_all(vq_paths), load_all(vg_paths)
+print(f'validation: {len(vq_paths)} queries ({len(val_names)} places), gallery {len(vg_paths)} images '
+      f'({len(vg_names)} places), decoded in {time.time() - t:.0f} s')
+
+HITS = {}
+for r in RUNS:
+    for k, v in predict(ckpt(r), XQ, XG, vg_year).items():
+        HITS[f'val/{r}/{k}'] = v == vq_lab
+VAL = pd.DataFrame({r: {k: 100 * HITS[f'val/{r}/{k}'].mean() for k in PROTOCOLS} for r in RUNS}).T
+VAL.to_csv(f'{OUT}/val.csv')
+display(VAL.round(2))
+
+order = sorted(RUNS, key=lambda r: (-VAL.loc[r, FINAL], r == 'vitb_global'))  # a tie goes to the cheaper ViT-S
+CHOSEN, SECOND = order[0], order[1]
+b, c, p = mcnemar(HITS[f'val/{CHOSEN}/{FINAL}'], HITS[f'val/{SECOND}/{FINAL}'])
+VAL_TEST = dict(chosen=CHOSEN, second=SECOND, lost=b, gained=c, p=p)  # lost = only the second right, gained = only the chosen
+best_proto = VAL.loc[CHOSEN].idxmax()
+print(f'CHOSEN on validation ({FINAL}): {CHOSEN} {VAL.loc[CHOSEN, FINAL]:.2f} vs {SECOND} {VAL.loc[SECOND, FINAL]:.2f}; '
+      f'only the chosen right {c}, only the second right {b}, exact McNemar p = {p:.3g}')
+print(f'best protocol of {CHOSEN} on validation: {best_proto} ({VAL.loc[CHOSEN, best_proto]:.2f})')
+del XQ, XG
+'''),
+('markdown', r'''
+## 4. Chấm test một lần
+Dòng chính là cấu hình chọn ở trên (`fit_<chosen>`, giao thức D4 + DBA năm). Các dòng khác chỉ để đối chiếu. Nếu gắn `vitb_global` gốc thì có thêm dòng `full: vitb_global` (mong đợi: lật $88{,}37$, D4 + DBA năm $90{,}26$) và phép so cặp với dòng chính.
+'''),
+('code', r'''
+tq_paths, tq_cls = images('test/query_drone')
+tg_paths, tg_names, tg_lab, tg_year = gallery('test/gallery_satellite')
+tq_lab = np.searchsorted(tg_names, tq_cls)
+if not FAKE:  # counts from the repo README
+    assert (len(tq_paths), len(tg_paths), len(tg_names)) == (2331, 18198, 3033)
+t = time.time()
+XQ, XG = load_all(tq_paths), load_all(tg_paths)
+print(f'test: {len(tq_paths)} queries, {len(tg_paths)} satellite images, decoded in {time.time() - t:.0f} s')
+
+MODELS = {f'fit_{r}': ckpt(r) for r in [CHOSEN] + [r for r in RUNS if r != CHOSEN]}
+for p in sorted(glob.glob(f'{INPUT}/**/net_119.pth', recursive=True)):  # attached full-train checkpoints
+    opt = yaml.safe_load(open(f'{os.path.dirname(p)}/opts.yaml'))
+    name = opt.get('name', os.path.basename(os.path.dirname(p)))
+    if not name.startswith('fit_'):
+        MODELS.setdefault(f'full: {name}', p)
+for m, path in MODELS.items():
+    for k, v in predict(path, XQ, XG, tg_year).items():
+        HITS[f'test/{m}/{k}'] = v == tq_lab
+TEST = pd.DataFrame({m: {k: 100 * HITS[f'test/{m}/{k}'].mean() for k in PROTOCOLS} for m in MODELS}).T
+TEST.insert(0, 'chosen on validation', [m == f'fit_{CHOSEN}' for m in TEST.index])
+TEST.to_csv(f'{OUT}/test.csv')
+display(TEST.round(2))
+np.savez_compressed(f'{OUT}/hits.npz', val_lab=vq_lab, test_lab=tq_lab, **HITS)
+
+MAIN = HITS[f'test/fit_{CHOSEN}/{FINAL}']
+print(f'HONEST stage 1 (chosen on validation, trained on fit places): fit_{CHOSEN}, {FINAL}: R@1 {100 * MAIN.mean():.2f}')
+if 'full: vitb_global' in MODELS:
+    b, c, p = mcnemar(HITS[f'test/full: vitb_global/{FINAL}'], MAIN)
+    print(f'full vitb_global vs fit_{CHOSEN} on test ({FINAL}): lost {b} / gained {c}, p = {p:.3g}')
+'''),
+('code', r'''
+# the pre-written reading of the results (table at the top)
+if CHOSEN == 'vitb_global':
+    print('Validation chooses vitb_global: the stage-1 configuration is chosen without the test set'
+          + (' (clearly: p < 0.05 against ' if VAL_TEST['p'] < 0.05 else ' (not separated from ') + f"{SECOND}, p = {VAL_TEST['p']:.3g}).")
+else:
+    print(f'Validation chooses {CHOSEN}, not vitb_global: the honest stage 1 is fit_{CHOSEN} '
+          f'({100 * MAIN.mean():.2f} on test); 90.26 stays marked as chosen on the test set.')
+if best_proto != FINAL:
+    print(f'On validation {CHOSEN} is best with {best_proto}, not {FINAL}: report it; the stage-1 protocol stays as fixed.')
+shutil.rmtree(DATA, ignore_errors=True)  # the drone cache; symlinks inside are removed, not followed
+print('outputs:', sorted(os.listdir(OUT)), '| checkpoints:', sorted(os.listdir(CK)))
+'''),
+]
+
+
+# ------------------------------------------------------------------ W+ frozen, on the nine training campuses
+def cut(s, a, b=None):
+    """The part of s from the first a up to the next b (default: the end)."""
+    i = s.index(a)
+    return s[i:] if b is None else s[i:s.index(b, i)]
+
+
+_T1_SETUP, _T1_SPLIT, _T1_TRAIN = (pick(TANG1, k)[1] for k in ('REPO, DATA, LOGS, OUT', 'def pick_groups', 'def shrink'))
+_IDX, _DECODE = DATA[:DATA.index('\nt = time.time()\nXQ')], DATA[DATA.index('\nt = time.time()\nXQ'):]
+_IDX = sub(sub(_IDX, "index('test/query_drone')", "index('train/drone')"), "index('test/gallery_satellite')", "index('train/satellite')")
+_IDX = sub(_IDX, "sorted(glob.glob(f'{ROOT}/{view}/*/*'))",
+           "sorted(p for p in glob.glob(f'{ROOT}/{view}/*/*') if p.lower().endswith(('.jpg', '.jpeg', '.png', '.tif')))")
+_IDX = sub(_IDX, "if 'DENSEUAV_ROOT' not in os.environ:  # counts from the repo README\n"
+                 "    assert (len(q_paths), len(g_paths), len(names)) == (2331, 18198, 3033)",
+           "if not FAKE:\n    assert (len(q_paths), len(g_paths), len(names)) == (6768, 13536, 2256)")
+
+CAMPUS = [
+('markdown', r'''
+# $W^+$ đóng băng trên 9 campus của tập train (Kaggle GPU T4 ×2)
+
+**Câu hỏi.** $W^+$ (`vote + dense`) đạt $95{,}50\%$ R@1 trên DenseUAV, nhưng được phát triển và chấm trên cùng 2331 truy vấn test, tức cùng 4 khu vực. Con số đó còn đúng ở khu vực khác không? Notebook này chạy lại **đúng** $W^+$ đó, không đổi mã hay tham số, trên 9 campus của tập train. $W^+$ chưa từng được chỉnh trên các campus này.
+
+**Cách làm, chốt trước khi chạy:**
+
+1. **Chia 4 phần theo campus nguyên.** Campus là thành phần liên thông của các vị trí train cách nhau không quá 200 m (658, 298, 6 × 200 và 100 vị trí). Phần 0 là tập kiểm định của `tang1_val_denseuav` (298 + 200), phần 1 là campus 658, hai phần còn lại là {3 × 200} và {2 × 200 + 100}.
+2. **Huấn luyện 4 mô hình ViT-B Global**, mỗi mô hình bỏ hẳn một phần, đúng lệnh và tham số của `vitb_global` (lr 0,003, bs 16, 120 epoch, seed 666). Mỗi campus chỉ được chấm bằng mô hình chưa thấy nó.
+3. **Chấm** 6768 truy vấn (3 ảnh UAV của mỗi vị trí), gallery là ảnh vệ tinh của cả 2256 vị trí train. Mọi thứ khác giữ nguyên như `wplus_denseuav.ipynb`: tầng 1 D4 + DBA năm, ứng viên trong 50 m, $W$ cục bộ $2\times16$ ô, $K=3$, 5 cụm. `K_CAM` = 1,0, là giá trị notebook đó đã chọn không dùng nhãn.
+
+**Kết quả chính:** R@1 của `vote + dense` trừ R@1 của tầng 1, tính riêng từng campus, rồi kiểm định dấu trên 9 campus. McNemar gộp mọi truy vấn chỉ là kết quả phụ, vì các truy vấn trong một campus không độc lập.
+
+**Đọc kết quả (viết trước khi chạy, chưa có số):**
+
+| `vote + dense` hơn tầng 1 ở | Việc tiếp theo |
+|---|---|
+| ít nhất 8/9 campus ($p\le0{,}04$) | $W^+$ được xác nhận ngoài 4 khu test. Báo cáo ghi mức tăng theo campus cạnh $95{,}50\%$, rồi mới thử các biến thể phiếu bầu. |
+| 6 đến 7 campus | Ghi "tăng nhưng không ổn định theo khu vực". Tìm nguyên nhân ở campus hỏng trước khi cải tiến. |
+| không quá 5 campus | $95{,}50\%$ không tổng quát hoá. Ghi vào báo cáo và dừng tối ưu $W^+$ trên DenseUAV. |
+
+**Kết quả phụ:** so với hybrid (tầng 1 + một $W$ ở tâm ảnh). Nếu `vote + dense` không hơn hybrid ở ít nhất 8/9 campus thì chỉ được nói $W^+$ hơn tầng 1, không được nói bỏ phiếu hơn một $W$. Các dòng `vote`, `dense` và tỉ lệ trong 5 m chỉ để mô tả.
+
+**Settings:** Accelerator `GPU T4 x2`, Internet `On`, Input: dataset `netvoych1k/denseuav`. *Save & Run All*. Ước tính khoảng 4 giờ: 4 lần huấn luyện, hai lần song song, mỗi lần 85 đến 89 phút (đo ở `tang1_val_denseuav`), phần còn lại suy từ thời gian của `wplus_denseuav`.
+
+**Nếu phiên bị dừng:** gắn output của chính notebook này vào phiên sau; lần huấn luyện nào đã có `net_119.pth` thì không chạy lại. Gắn output của `tang1_val_denseuav` cũng được: `fit_vitb_global` của nó chính là mô hình của phần 0.
+
+**Output** trong `/kaggle/working/wplus_campus/`: `tests.csv` (kiểm định theo campus), `by_campus.csv`, `summary.csv` (gộp), `per_query.csv` (có vị trí ước lượng), `split.csv`. Checkpoint ở `/kaggle/working/DenseUAV/checkpoints/fit_*/`, cần giữ lại cho các bước chọn biến thể sau này.
+'''),
+('code', sub(sub(_T1_SETUP, 'tang1_val', 'wplus_campus'), 'import glob, os, queue, shutil, subprocess, sys, time',
+             'import copy, glob, math, os, queue, re, shutil, subprocess, sys, time')
+ + '\n\n' + cut(SETUP, '@torch.no_grad()')),
+('markdown', r'''
+## 1. $W^+$ và tự kiểm trên thế giới tổng hợp
+Ô dưới chép nguyên từ `wplus_denseuav.ipynb`. Nó phải qua trước khi tốn 3 giờ huấn luyện.
+'''),
+('code', WPLUS_CORE),
+('markdown', r'''
+## 2. Dữ liệu và cách chia campus
+Truy vấn là `train/drone`, gallery là `train/satellite`. Cách đọc GPS, đổi sang mét và kích thước ô vệ tinh giống `wplus_denseuav.ipynb`. Các campus cách nhau hơn 200 m theo định nghĩa, nên không cần vùng đệm.
+'''),
+('code', _IDX + r'''
+
+LINK_M = 200.0  # campus = connected component of places within 200 m (the report's definition)
+VAL_FRAC = (0.15, 0.25)  # fold 0 = the validation set of tang1_val_denseuav.ipynb, same rule and seed
+
+
+''' + cut(_T1_SPLIT, 'def pick_groups', 'gps = load_gps') + r'''pairs = cKDTree(xy).query_pairs(LINK_M, output_type='ndarray')
+n_camp, camp = connected_components(coo_matrix((np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])), shape=(len(xy),) * 2),
+                                    directed=False)
+size = np.bincount(camp)
+rest = sorted(set(camp[~pick_groups(camp)]), key=lambda c: (-size[c], c))  # the other campuses, largest first
+half = 1 + len(rest) // 2
+FOLD = np.zeros(len(names), int)  # held-out fold of each place
+for k, cs in enumerate((rest[:1], rest[1:half], rest[half:]), 1):
+    FOLD[np.isin(camp, cs)] = k
+if not FAKE:
+    assert sorted(size, reverse=True) == [658, 298] + [200] * 6 + [100]
+    assert np.bincount(FOLD).tolist() == [498, 658, 600, 500]
+pd.DataFrame({'place': names, 'campus': camp, 'fold': FOLD, 'east_m': xy[:, 0], 'north_m': xy[:, 1]}).to_csv(
+    f'{OUT}/split.csv', index=False)
+print(f'{Q} queries, {len(names)} places, {n_camp} campuses')
+display(pd.DataFrame({'fold': pd.Series(FOLD).groupby(camp).first(), 'places': size}).rename_axis('campus').sort_values('fold'))
+'''),
+('markdown', r'''
+## 3. Huấn luyện 4 mô hình
+Chép từ `tang1_val_denseuav.ipynb`: cùng cache ảnh UAV cạnh ngắn 512 px, cùng lệnh `train.py`, mỗi GPU một lần chạy. Log ở `/kaggle/working/logs/fit_<tên>.log`. Cuối ô, mỗi checkpoint phải đúng cấu hình và đúng số vị trí huấn luyện của phần đó.
+'''),
+('code', cut(_T1_TRAIN, 'def link', 'IMG = (') + cut(_T1_TRAIN, 'BASE = dict', 'RUNS = {') + r'''RUNS = {r: {'backbone': 'ViTB-224'} for r in ('vitb_global', 'vitb_fold1', 'vitb_fold2', 'vitb_fold3')}  # run k never sees fold k
+
+t = time.time()
+for c in names:
+    os.makedirs(f'{DATA}/drone/{c}', exist_ok=True)
+with ThreadPool(os.cpu_count()) as pool:
+    pool.map(shrink, [(p, f'{DATA}/drone/{c}/{os.path.basename(p)}') for p, c in zip(q_paths, q_cls)], chunksize=32)
+for k, r in enumerate(RUNS):
+    fit = [n for n, f in zip(names, FOLD) if f != k]
+    for view, src in (('drone', f'{DATA}/drone'), ('satellite', f'{ROOT}/train/satellite')):
+        os.makedirs(f'{DATA}/{r}/{view}', exist_ok=True)
+        for c in fit:
+            link(f'{src}/{c}', f'{DATA}/{r}/{view}/{c}')
+        assert sorted(os.listdir(f'{DATA}/{r}/{view}')) == fit
+print(f'{len(q_paths)} drone images cached in {time.time() - t:.0f} s')
+
+''' + sub(cut(_T1_TRAIN, 'DEADLINE_H = float'), "f'{DATA}/fit'", "f'{DATA}/{run}'") + r'''    assert opt['nclasses'] == (FOLD != list(RUNS).index(r)).sum(), (r, 'was trained on another split')
+shutil.rmtree(DATA, ignore_errors=True)  # the drone cache; symlinks inside are removed, not followed
+'''),
+('markdown', r'''
+## 4. Tầng 1, hybrid và $W^+$ trên từng phần
+Mã tầng 1, hybrid và vòng $W^+$ theo đúng `wplus_denseuav.ipynb`, chỉ khác là mỗi phần dùng mô hình của nó và `K_CAM` cố định 1,0. Mốc: phần 0 ở `tang1_val_denseuav` có R@1 $74{,}16$ (lật ảnh) và $74{,}10$ (D4 + DBA năm). Gắn output của notebook đó thì phải ra đúng hai số này; huấn luyện lại thì có thể lệch chút ít.
+'''),
+('code', _DECODE.strip('\n') + '\n\n' + cut(VIT, 'IN_MEAN = ') + r'''
+
+K_CAM, RADIUS_M = 1.0, 50.0  # frozen: K_CAM is the label-free pick of wplus_denseuav.ipynb
+QK = {h: query_kernels(R_TOK * SAT_SIDE[h] / (K_CAM * h)) for h in HEIGHTS}
+POS = torch.from_numpy(pos).float().to(DEV)
+K48 = disc_kernels(torch.tensor([[G / 2, G / 2]]), G / 2, 4, 8, 'decay')[0].view(4, 8, -1)  # densev4's one W at the centre
+VITS = {}
+p_flip, p1, p_single, p_hybrid, p_dense, p_s1dense, n_cand = np.zeros((7, Q), int)  # chosen place of every row, candidates
+VOTE, VOTE_DENSE, PSI, SUPPORT, ORACLE = np.zeros((Q, 2)), np.zeros((Q, 2)), np.zeros(Q), np.zeros(Q), np.zeros(Q, bool)
+
+
+def evaluate(k):
+    """Every query of fold k with the model that never saw its campus: fills their rows of the arrays above."""
+    rows, t = np.flatnonzero(FOLD[q_lab] == k), time.time()
+    n, path = len(rows), ckpt(list(RUNS)[k])
+    vit = make_model(SimpleNamespace(**yaml.safe_load(open(f'{os.path.dirname(path)}/opts.yaml'))))
+    vit.load_state_dict(torch.load(path, map_location='cpu'))
+    VITS.update({d: copy.deepcopy(vit).to(d).eval() for d in DEVS})
+
+    # stage 1: D4 on both views + the two years of a tile (DBA)
+    fq, fg = run2(d4_features, XQ[rows], 64).numpy(), run2(d4_features, XG, 64).numpy()
+    dba = np.zeros((key.max() + 1, fg.shape[2]), np.float32)
+    np.add.at(dba, key, fg[:, 1])
+    dba /= np.linalg.norm(dba, axis=1, keepdims=True)
+    p_flip[rows] = (fq[:, 0] @ fg[:, 0].T).reshape(n, -1, NG).max(2).argmax(1)
+    S1 = (fq[:, 1] @ dba[key].T).reshape(n, -1, NG).max(2)
+    p1[rows] = S1.argmax(1)
+    cand = np.linalg.norm(xy[None] - xy[p1[rows]][:, None], axis=2) <= RADIUS_M  # (query, place)
+    n_cand[rows], ORACLE[rows] = cand.sum(1), cand[np.arange(n), q_lab[rows]]
+
+    # hybrid: one W at the image centre, 4 x 8, f_decay, sector-shift heading
+    gi = np.flatnonzero(cand.any(0)[g_lab])  # every image of every place that is a candidate of some query
+    Tq, Tg = run2(tokens, XQC[rows], 64), run2(tokens, XG[gi], 64)
+    dq, dg = (torch.cat([F.normalize(torch.einsum('bpc,rsp->brsc', T[i:i + 256].to(DEV).float(), K48), dim=-1).half()
+                         for i in range(0, len(T), 256)]) for T in (Tq, Tg))
+    best = None
+    for s in range(8):
+        g = dg.roll(s, 2).flatten(1)
+        c = torch.cat([(q @ g.T).float() for q in dq.flatten(1).split(256)]) / 32
+        best = c if best is None else torch.maximum(best, c)
+    S_W = np.full((n, len(g_lab)), -np.inf, np.float32)
+    S_W[:, gi] = best.cpu().numpy()
+    S_W = S_W.reshape(n, -1, NG).max(2)
+    del dq, dg, best, g, c
+    torch.cuda.empty_cache()
+
+    CI = np.argsort(~cand, 1, kind='stable')[:, :cand.sum(1).max()]  # (query, slot): candidate places first
+    PAD = np.where(np.take_along_axis(cand, CI, 1), 0, -np.inf).astype(np.float32)
+
+    def zc(Sc):  # scores on the candidate slots, z-scored per query over its candidates, 0 on the padding
+        s = np.where(PAD == 0, np.take_along_axis(Sc, CI, 1).astype(np.float64), np.nan)
+        return np.nan_to_num((s - np.nanmean(s, 1, keepdims=True)) / (np.nanstd(s, 1, keepdims=True) + 1e-9)).astype(np.float32)
+
+    top = lambda score: CI[np.arange(n), (score + PAD).argmax(-1)]
+    p_single[rows], p_hybrid[rows] = top(zc(S_W)), top(zc(S1) + zc(S_W))
+
+    # W+ on the candidate tiles at the query's height, tokens averaged over the two years
+    k2 = key[gi]
+    assert (k2[0::2] == k2[1::2]).all()
+    TM = Tg[0::2] / 2 + Tg[1::2] / 2  # (place-height, G*G, d) fp16
+    row_of = np.full(key.max() + 1, -1)
+    row_of[k2[0::2]] = np.arange(len(TM))
+    DS = np.full((n, len(names)), -np.inf, np.float32)
+    for j, i in enumerate(rows):
+        pl, h = np.flatnonzero(cand[j]), int(q_h[i])
+        maps = TM[row_of[pl * len(HEIGHTS) + q_hi[i]]].to(DEV)
+        r = localize_one(Tq[j].to(DEV), maps, POS[pl], K_CAM * h / G, SAT_SIDE[h] / G, *QK[h])
+        VOTE[i], VOTE_DENSE[i] = r['vote'].cpu().numpy(), r['vote_dense'].cpu().numpy()
+        PSI[i], SUPPORT[i], DS[j, pl] = r['psi'], r['support'], r['dense'].cpu().numpy()
+    p_dense[rows], p_s1dense[rows] = DS.argmax(1), top(zc(S1) + zc(DS))
+    ok = lambda p: 100 * (p[rows] == q_lab[rows]).mean()
+    print(f'fold {k} ({path}): {n} queries, R@1 flip {ok(p_flip):.2f}, stage 1 {ok(p1):.2f}, hybrid {ok(p_hybrid):.2f}; '
+          f'{n_cand[rows].mean():.1f} candidates, oracle {100 * ORACLE[rows].mean():.2f}; {time.time() - t:.0f} s', flush=True)
+
+
+for k in range(len(RUNS)):
+    evaluate(k)
+'''),
+('markdown', r'''
+## 5. Kết quả
+- `by_campus`: R@1 từng campus và chênh lệch của `vote + dense` với tầng 1 (`diff`). `oracle` là tỉ lệ ô đúng nằm trong 50 m quanh top-1.
+- `tests`: mỗi dòng là một phép so. `better / worse` đếm campus, `sign p` là kiểm định dấu hai phía (campus bằng nhau bị bỏ), `mean diff` là trung bình không trọng số trên các campus. `lost / gained / McNemar p` gộp mọi truy vấn, chỉ để tham khảo.
+- `summary`: các chỉ số gộp như `wplus_denseuav.ipynb`.
+'''),
+('code', HELPERS + r'''
+PRIMARY, STAGE1, HYBRID = 'F1 W+: vote + dense', *[r for r in ANCHORS if r.startswith(('stage 1', 'hybrid'))]
+ROWS = {**ANCHORS, 'F1 W+: vote': place_err(nearest(VOTE), VOTE), PRIMARY: place_err(nearest(VOTE_DENSE), VOTE_DENSE),
+        'F1 W+: dense': place_err(p_dense, pos[p_dense]),
+        'F1 W+: stage 1 + dense, lambda 1': place_err(p_s1dense, pos[p_s1dense])}
+q_camp = camp[q_lab]
+by_camp = lambda x: 100 * pd.Series(np.asarray(x, float)).groupby(q_camp).mean()
+R1 = pd.DataFrame({r: by_camp(v[0] == q_lab) for r, v in ROWS.items()})  # (campus, row)
+
+BYC = pd.concat([pd.DataFrame({'fold': pd.Series(FOLD).groupby(camp).first(), 'places': size, 'oracle': by_camp(ORACLE)}), R1,
+                 (R1[PRIMARY] - R1[STAGE1]).rename('diff'),
+                 by_camp(ROWS[PRIMARY][1] <= 5).rename('vote + dense: err <= 5 m')], axis=1).rename_axis('campus')
+BYC.to_csv(f'{OUT}/by_campus.csv')
+display(BYC.round(2))
+
+
+def campus_test(new, ref):
+    """Sign test over campuses of R@1 new - ref (primary), and the pooled exact McNemar (reference only)."""
+    d = R1[new] - R1[ref]
+    up, down = int((d > 0).sum()), int((d < 0).sum())
+    return {'better': up, 'worse': down, 'campuses': len(d), 'sign p': binomtest(up, up + down).pvalue if up + down else 1.0,
+            'mean diff': d.mean(), 'min diff': d.min(), 'max diff': d.max(),
+            **dict(zip(('lost', 'gained', 'McNemar p'), mcnemar(ROWS[new][0] == q_lab, ROWS[ref][0] == q_lab)))}
+
+
+TESTS = pd.DataFrame({f'{a} vs {b}': campus_test(a, b) for a, b in (
+    (PRIMARY, STAGE1), (PRIMARY, HYBRID), (HYBRID, STAGE1), (PRIMARY, 'F1 W+: vote'), (PRIMARY, 'F1 W+: dense'))}).T
+TESTS.to_csv(f'{OUT}/tests.csv')
+display(TESTS.round(4))
+
+SUM = pd.DataFrame({r: metrics(*v, REFS) for r, v in ROWS.items()}).T
+SUM.to_csv(f'{OUT}/summary.csv')
+display(SUM.round(4))
+
+pd.DataFrame({'query': [os.path.relpath(p, ROOT) for p in q_paths], 'campus': q_camp, 'fold': FOLD[q_lab], 'height': q_h,
+              'true place': q_lab, 'candidates': n_cand, 'oracle': ORACLE, 'support': SUPPORT, 'psi (deg)': np.degrees(PSI),
+              **{f'{n} {a} (m)': P[:, j] for n, P in (('true', pos[q_lab]), ('vote', VOTE), ('vote + dense', VOTE_DENSE))
+                 for j, a in enumerate(('east', 'south'))},
+              **{f'{r}: place': v[0] for r, v in ROWS.items()}, **{f'{r}: err (m)': v[1] for r, v in ROWS.items()}}
+             ).to_csv(f'{OUT}/per_query.csv', index=False)
+
+# the pre-written reading (table at the top)
+up, up_h, n = TESTS['better'].iloc[0], TESTS['better'].iloc[1], len(R1)
+print(f'PRIMARY: vote + dense beats stage 1 on {up:.0f} of {n} campuses, sign p = {TESTS["sign p"].iloc[0]:.4f}, '
+      f'mean diff {TESTS["mean diff"].iloc[0]:+.2f} points')
+print('->', 'W+ is confirmed outside the four test areas' if up >= 8 else
+      'W+ helps but not in every area: look at the failing campuses before any upgrade' if up >= 6 else
+      '95.50 does not generalise: report it and stop tuning W+ on DenseUAV')
+print(f'vs the hybrid: better on {up_h:.0f} of {n} campuses ->', 'voting beats one W at the centre' if up_h >= 8 else
+      'only claim that W+ beats stage 1, not that voting beats one W')
+print(sorted(os.listdir(OUT)))
+'''),
+('markdown', r'''
+## 6. Giới hạn
+- Chín campus vẫn thuộc một bộ dữ liệu: cùng máy ảnh, cùng độ cao, cùng nguồn ảnh vệ tinh. Kết quả nói về khu vực mới, không nói về máy bay hay địa hình khác.
+- Các campus trong cùng một phần dùng chung một mô hình, nên không độc lập hoàn toàn. Mỗi mô hình chỉ có một seed.
+- Mỗi mô hình huấn luyện trên 1598 đến 1758 vị trí thay vì 2256, nên R@1 tuyệt đối không so trực tiếp với $90{,}26$ và $95{,}50$. Chỉ chênh lệch trong cùng một campus là có nghĩa.
+- Hai campus của phần 0 đã được dùng để chọn ViT-B cho tầng 1 (`tang1_val_denseuav`). Phép so chính dùng cùng một mô hình ở cả hai vế nên lựa chọn đó không thiên vị $W^+$.
+- Sau lần chạy này, 9 campus trở thành tập kiểm định của $W^+$. Biến thể chọn trên chúng phải được xác nhận ở nơi khác.
+'''),
+]
+
+
+# ------------------------------------------------------------------ voting variants with the stage-1 score, nine campuses
+_EVAL, _RES = pick(CAMPUS, 'def evaluate')[1], pick(CAMPUS, 'def campus_test')[1]
+
+VARIANTS = [
+('markdown', r'''
+# Biến thể phiếu bầu của $W^+$, cộng điểm tầng 1, trên 9 campus (Kaggle GPU T4 ×2)
+
+**Câu hỏi.** Ở `wplus_campus_denseuav` (22/12/2026), $W^+$ hơn tầng 1 trên 9/9 campus nhưng chỉ hơn hybrid (tầng 1 + một $W$ ở tâm ảnh) trên 5/9. Phép so đó không cân: hybrid cộng điểm tầng 1, $W^+$ thì không. Khi hai vế cùng cộng điểm tầng 1, bỏ phiếu có hơn một $W$ không? Và ba cách lọc phiếu dưới đây có giúp thêm không?
+
+**Điểm phiếu của một ứng viên.** Mỗi tâm token UAV bỏ phiếu cho 3 tâm vệ tinh giống nhất, đúng như $W^+$ gốc. Điểm của một phiếu là số phiếu cùng cụm (bán kính 1 token, 1,5 quạt). Phiếu thuộc về vị trí có GPS gần nó nhất trong mọi vị trí. Ứng viên nhận điểm của phiếu tốt nhất thuộc về nó, hoặc 0 nếu không có phiếu. Sau đó cộng như hybrid: $z(s_1)+z(\text{phiếu})$, $\lambda=1$. Không có tham số mới. Bước kiểm chứng dày bỏ đi vì nó không giúp gì ở lần chạy trước.
+
+**Bốn cấu hình, liệt kê trước:**
+
+| Tên | Token để so | Phiếu được giữ |
+|---|---|---|
+| `votes` | token thô | tất cả ($W^+$ gốc) |
+| `votes, mutual` | token thô | chỉ phiếu hai chiều: tâm UAV cũng nằm trong 3 tâm UAV giống tâm vệ tinh đó nhất |
+| `votes, diff` | token vi sai | tất cả |
+| `votes, diff, mutual` | token vi sai | chỉ phiếu hai chiều |
+
+Token vi sai là cặp hiệu (trái–phải, trên–dưới) của các token kề nhau. Khi thử hướng $\psi$, cặp hiệu của ảnh UAV được **xoay theo $\psi$** trước khi so. Không xoay thì một cặp khớp đúng chỉ có độ giống $\cos\psi$ (đã chứng minh trong Lean: `axis_diff_inner`, `axis_diff_steered`); ô tự kiểm có đối chứng cho việc này.
+
+**Cách đọc, viết trước khi chạy.** Đơn vị là campus. "Đạt" nghĩa là hơn ở ít nhất 8/9 campus; campus bằng nhau không tính là hơn.
+
+1. **Chọn cấu hình.** So ba cấu hình lọc phiếu với `votes`, tất cả đều cộng điểm tầng 1. Trong các cấu hình đạt, chọn cấu hình có mức tăng trung bình lớn nhất. Không cấu hình nào đạt thì giữ `votes`.
+2. **Kết quả chính:** cấu hình đã chọn so với hybrid.
+
+| Cấu hình đã chọn so với hybrid | Việc tiếp theo |
+|---|---|
+| hơn ở ít nhất 8/9 campus | Trên 9 campus này, bỏ phiếu hơn một $W$ khi cùng có điểm tầng 1. Chốt cấu hình này, sang bước đổi backbone, rồi xác nhận trên dữ liệu khác. |
+| không quá 7/9 campus | Dừng cải tiến phiếu bầu trên DenseUAV. Báo cáo ghi: hybrid cho R@1, $W^+$ cho toạ độ và hướng bay. |
+
+Nếu không cấu hình nào thật sự hơn và các campus độc lập, xác suất để ít nhất một trong bốn cấu hình hơn hybrid ở 8/9 campus do may mắn không quá $4\times10/512\approx7{,}8\%$.
+
+**Đây là bước chọn, không phải xác nhận.** Giả thuyết "thiếu điểm tầng 1" được rút ra từ chính 9 campus này, nên kết quả dương vẫn phải kiểm ở nơi khác. Notebook không chạm vào tập test.
+
+**Settings:** Accelerator `GPU T4 x2`, Internet `On`. Input, **bắt buộc cả hai**:
+- dataset `netvoych1k/denseuav`;
+- output của lần chạy `wplus_campus_denseuav` (có 4 thư mục `fit_*`). Thiếu thì notebook dừng ngay ở ô 3, không huấn luyện lại.
+
+*Save & Run All*. Ước tính 35–45 phút, chưa đo trên T4: lần trước mỗi phần mất 341–396 s, và trên máy cá nhân bốn cấu hình chậm hơn $W^+$ gốc khoảng 1,3 lần (74 so với 58 ms mỗi truy vấn).
+
+**Output** trong `/kaggle/working/wplus_variants/`: `tests.csv`, `by_campus.csv`, `summary.csv`, `votes.csv` (phiếu đúng bị loại bao nhiêu), `per_query.csv`.
+'''),
+('code', sub(pick(CAMPUS, 'def run2')[1], 'wplus_campus', 'wplus_variants')),
+('markdown', r'''
+## 1. $W^+$ gốc, các biến thể và tự kiểm
+Ô đầu chép nguyên từ `wplus_denseuav.ipynb`. Ô sau thêm phiếu hai chiều, token vi sai và điểm phiếu theo ứng viên. Tự kiểm trên thế giới tổng hợp: `votes` phải cho đúng cụm thắng của $W^+$ gốc; cả bốn cấu hình phải tìm được vị trí đúng và hướng đúng; token vi sai **không xoay** phải kém hẳn.
+'''),
+('code', WPLUS_CORE),
+('code', r'''
+CONFIGS = {'votes': (False, False), 'votes, mutual': (False, True),
+           'votes, diff': (True, False), 'votes, diff, mutual': (True, True)}  # name -> (differential tokens, mutual votes)
+
+
+def diff_tokens(T):
+    """tokens (b, G*G, d) -> (b, G*G, 2d): differences of neighbouring tokens along the columns, then along the rows
+    (central inside the grid, one-sided on its rim)."""
+    row, col = torch.gradient(T.float().unflatten(1, (G, G)), dim=(1, 2))
+    return torch.cat([col, row], -1).flatten(1, 2)
+
+
+def rot_match_diff(dq, dr):
+    """rot_match for differential tokens: before shift s is scored, the (column, row) pair of the drone cells is turned by
+    psi = -s * DTH into the map frame (Lean: axis_diff_steered)."""
+    a, b = dq.chunk(2, -1)
+    r, out = dr.unflatten(1, (N_R, N_T)).half(), []
+    for s in range(N_T):
+        cs, sn = math.cos(-s * DTH), math.sin(-s * DTH)
+        q = torch.cat([cs * a - sn * b, sn * a + cs * b], -1)
+        out.append(q.flatten(1).half() @ r.roll(s, 2).flatten(1).T)
+    return torch.stack(out).float().div(N_R * N_T).max(0)
+
+
+def cast_votes(oq, P, d, s, rho, mutual, K=VOTE_K):
+    """The votes of vote_pose, all of them: positions C (m K, 2), headings, scores and neighbourhoods. mutual: the vote of
+    drone centre i for tile centre j is kept only if i is among the K drone centres nearest to j (all kept if none is).
+    A dropped vote scores -1 and counts for nobody."""
+    dk, idx = d.topk(K, 1, largest=False)
+    psi = -s.gather(1, idx).float() * DTH
+    C = (P[idx] - rot(oq[:, None], psi)).reshape(-1, 2)
+    alive = torch.ones_like(idx, dtype=torch.bool)
+    if mutual:
+        back = d.topk(K, 0, largest=False).indices  # (K, V): the drone centres each tile centre chooses
+        alive = (back[:, idx] == torch.arange(len(d), device=d.device)[:, None]).any(0)
+        if not alive.any():
+            alive = ~alive
+    psi, dk, alive = psi.reshape(-1), dk.reshape(-1), alive.reshape(-1)
+    near = torch.cdist(C, C) <= rho
+    near &= ((psi[:, None] - psi[None] + math.pi) % (2 * math.pi) - math.pi).abs() <= 1.5 * DTH
+    near &= alive[None] & alive[:, None]
+    score = near.sum(1) - 0.5 * dk / dk.max().clamp_min(1e-9)
+    return C, psi, torch.where(alive, score, torch.full_like(score, -1.0)), near
+
+
+def cluster(C, psi, near, w):
+    """Mean position and circular mean heading of the neighbourhoods of the votes w (n,)."""
+    m = near[w].float()
+    return m @ C / m.sum(1, keepdim=True).clamp_min(1), torch.atan2(m @ torch.sin(psi), m @ torch.cos(psi))
+
+
+def place_votes(C, psi, score, near, places, pl):
+    """Vote score, position and heading of every candidate place pl (n,) (indices into places (N, 2)): the best vote whose
+    nearest place, among ALL places, is that candidate; score 0 and the place itself when it has no vote."""
+    owner = torch.cdist(C, places).argmin(1)
+    best, w = torch.where(owner[None] == pl[:, None], score, score.new_tensor(-1.0)).max(1)
+    X, ang = cluster(C, psi, near, w)
+    has = best > 0
+    return best.clamp_min(0), torch.where(has[:, None], X, places[pl]), torch.where(has, ang, torch.zeros_like(ang))
+
+
+@torch.no_grad()
+def vote_configs(tq, maps, ppos, sp_q, sp_g, kq, lq):
+    """cast_votes of every configuration for one drone image (arguments as localize_one)."""
+    P, oq, out = (ppos[:, None] + (LR - G / 2) * sp_g).flatten(0, 1), (lq - G / 2) * sp_q, {}
+    for diff in (False, True):
+        f, match = (diff_tokens, rot_match_diff) if diff else (lambda T: T, rot_match)
+        sim, s = match(describe(f(tq[None]), kq)[0], describe(f(maps), KR).flatten(0, 1))
+        for name, (df, mutual) in CONFIGS.items():
+            if df == diff:
+                out[name] = cast_votes(oq, P, 1 - sim, s, VOTE_RHO * sp_g, mutual)
+    return out
+
+
+def selfcheck_variants(n=24):
+    ppos, maps, view, sp_g = synthetic_world()
+    sp_q = 80 / G
+    kq, lq = query_kernels(R_TOK * sp_g / sp_q)
+    hit, dpsi, kept, plain = dict.fromkeys(CONFIGS, 0), {c: [] for c in CONFIGS}, {c: [] for c in CONFIGS}, 0
+    for i, psi, cand in synthetic_queries(ppos, n):
+        tq = view(ppos[i], psi, sp_q)
+        args = (tq, maps[cand], ppos[cand], sp_q, sp_g, kq, lq)
+        V, ref = vote_configs(*args), localize_one(*args)
+        for c, v in V.items():
+            sc, X, ang = place_votes(*v, ppos, cand)
+            j = int(sc.argmax())
+            hit[c] += int(cand[j]) == i
+            dpsi[c].append(abs((float(ang[j]) - psi + math.pi) % (2 * math.pi) - math.pi))
+            true = (v[0] - ppos[i]).norm(dim=1) <= VOTE_RHO * sp_g
+            kept[c].append(float((true & (v[2] > 0)).sum() / true.sum().clamp_min(1)))
+        C, a, sc, near = V['votes']  # the unfiltered votes must give the winning cluster of the original W+
+        X, _ = cluster(C, a, near, sc.argmax()[None])
+        assert torch.allclose(X[0], ref['vote'], atol=1e-3) and abs(float(sc.max()) - ref['support']) < 1e-3
+        # negative control: differential tokens compared along the fixed image axes, not turned with the heading
+        sim, s = rot_match(describe(diff_tokens(tq[None]), kq)[0], describe(diff_tokens(maps[cand]), KR).flatten(0, 1))
+        P = (ppos[cand][:, None] + (LR - G / 2) * sp_g).flatten(0, 1)
+        plain += int(cand[place_votes(*cast_votes((lq - G / 2) * sp_q, P, 1 - sim, s, VOTE_RHO * sp_g, False), ppos, cand)[0].argmax()]) == i
+    print(f'selfcheck_variants, places found of {n}: {hit}; differential tokens NOT turned with the heading: {plain}')
+    print('worst heading error (deg):', {c: round(math.degrees(max(v)), 1) for c, v in dpsi.items()},
+          '| true votes kept:', {c: round(float(np.mean(v)), 3) for c, v in kept.items()})
+    assert min(hit.values()) >= 0.9 * n, hit
+    assert max(np.median(v) for v in dpsi.values()) <= DTH, 'wrong heading: check the sign of psi in rot_match_diff'
+    assert plain <= 0.7 * hit['votes, diff'], 'the control should fail: the steering is not what makes diff tokens work'
+
+
+selfcheck_variants()
+'''),
+('markdown', r'''
+## 2. Dữ liệu, các phần và 4 checkpoint
+Giống `wplus_campus_denseuav.ipynb`. Bốn checkpoint phải đến từ cùng một lần chạy và đúng cách chia: mỗi mô hình có số lớp bằng số vị trí nằm ngoài phần của nó.
+'''),
+('code', pick(CAMPUS, 'def pick_groups')[1] + r'''
+RUNS = ('vitb_global', 'vitb_fold1', 'vitb_fold2', 'vitb_fold3')  # run k never saw fold k
+_f1 = sorted(glob.glob(f'{INPUT}/**/fit_vitb_fold1/net_119.pth', recursive=True))
+assert _f1, 'attach the output of wplus_campus_denseuav (Add Input > Notebooks): its four fit_* checkpoints are needed'
+
+
+def ckpt(run):
+    # next to fit_vitb_fold1, never the fit_vitb_global of another attached notebook
+    return f'{os.path.dirname(os.path.dirname(_f1[0]))}/fit_{run}/net_119.pth'
+
+
+for k, r in enumerate(RUNS):
+    assert os.path.exists(ckpt(r)), f'missing {ckpt(r)}'
+    opt = yaml.safe_load(open(f'{os.path.dirname(ckpt(r))}/opts.yaml'))
+    assert opt['backbone'] == 'ViTB-224' and opt['nclasses'] == (FOLD != k).sum(), (r, 'was trained on another split')
+print('checkpoints from', os.path.dirname(os.path.dirname(_f1[0])))
+'''),
+('markdown', r'''
+## 3. Tầng 1, hybrid và bốn cấu hình trên từng phần
+Tầng 1 và hybrid chép nguyên từ notebook trước. Cuối ô, nếu có `wplus_campus/per_query.csv` của lần chạy trước thì so từng truy vấn: tầng 1, hybrid và `vote` phải trùng.
+'''),
+('code', cut(_EVAL, _EVAL[:20], 'p_flip, p1, p_single') + r'''p_flip, p1, p_single, p_hybrid, n_cand = np.zeros((5, Q), int)  # chosen place of every row, candidates
+ORACLE = np.zeros(Q, bool)
+ALONE = {c: np.zeros((Q, 2)) for c in CONFIGS}         # position of the winning cluster, no stage-1 score
+P_SUM = {c: np.zeros(Q, int) for c in CONFIGS}         # place chosen by z(stage 1) + z(votes)
+X_SUM = {c: np.zeros((Q, 2)) for c in CONFIGS}         # and its position
+PSI = {c: np.zeros(Q) for c in CONFIGS}                # and heading
+N_VOTE = {c: np.zeros((Q, 3), int) for c in CONFIGS}   # kept votes, kept votes near the truth, all votes near the truth
+
+
+''' + cut(_EVAL, 'def evaluate', '    DS = np.full(') + r'''    VS = {c: np.full((n, len(names)), -np.inf, np.float32) for c in CONFIGS}
+    XS = {c: np.zeros((n, len(names), 3), np.float32) for c in CONFIGS}  # position and heading of every candidate
+    for j, i in enumerate(rows):
+        pl, h = np.flatnonzero(cand[j]), int(q_h[i])
+        maps, sp_g = TM[row_of[pl * len(HEIGHTS) + q_hi[i]]].to(DEV), SAT_SIDE[h] / G
+        ipl = torch.from_numpy(pl).to(DEV)
+        for c, v in vote_configs(Tq[j].to(DEV), maps, POS[ipl], K_CAM * h / G, sp_g, *QK[h]).items():
+            C, a, sc, near = v
+            s, X, ang = place_votes(*v, POS, ipl)
+            true = (C - POS[q_lab[i]]).norm(dim=1) <= VOTE_RHO * sp_g  # label used for the vote statistics only
+            VS[c][j, pl], XS[c][j, pl] = s.cpu().numpy(), torch.cat([X, ang[:, None]], 1).cpu().numpy()
+            ALONE[c][i] = cluster(C, a, near, sc.argmax()[None])[0][0].cpu().numpy()
+            N_VOTE[c][i] = [int((sc > 0).sum()), int((true & (sc > 0)).sum()), int(true.sum())]
+    ok = lambda p: 100 * (p[rows] == q_lab[rows]).mean()
+    for c in CONFIGS:
+        P_SUM[c][rows] = top(zc(S1) + zc(VS[c]))
+        best = XS[c][np.arange(n), P_SUM[c][rows]]
+        X_SUM[c][rows], PSI[c][rows] = best[:, :2], best[:, 2]
+    print(f'fold {k}: {n} queries, R@1 stage 1 {ok(p1):.2f}, hybrid {ok(p_hybrid):.2f}, stage 1 + '
+          + ', '.join(f'[{c}] {ok(P_SUM[c]):.2f}' for c in CONFIGS) + f'; {time.time() - t:.0f} s', flush=True)
+
+
+for k in range(len(RUNS)):
+    evaluate(k)
+''' + cut(HELPERS, 'def nearest', 'def mcnemar') + r'''_old = sorted(glob.glob(f'{INPUT}/**/wplus_campus/per_query.csv', recursive=True))
+if _old:  # the frozen rows of the first run, query by query
+    old = pd.read_csv(_old[0])
+    assert (old['query'].str.replace('\\', '/') == [os.path.relpath(p, ROOT).replace('\\', '/') for p in q_paths]).all()
+    AGREE = {r: 100 * (old[f'{r}: place'].to_numpy() == p).mean() for r, p in (
+        ('stage 1: ViT-B D4 + DBA', p1), ('hybrid: stage 1 + one W, fixed (densev4)', p_hybrid), ('F1 W+: vote', nearest(ALONE['votes'])))}
+    print('same place as in the first run (% of queries):', {r: round(v, 2) for r, v in AGREE.items()})
+    if min(AGREE.values()) < 99:
+        print('WARNING: the first run is not reproduced; find out why before reading the results')
+else:
+    print('no per_query.csv of the first run attached; expected pooled R@1: stage 1 82.98, hybrid 88.27, vote alone 90.19')
+'''),
+('markdown', r'''
+## 4. Kết quả
+- `by_campus`: R@1 từng campus. Các dòng `stage 1 + ...` là bốn cấu hình được so; các dòng `alone` không có điểm tầng 1, chỉ để mô tả.
+- `tests`: `better / worse` đếm campus, `sign p` là kiểm định dấu hai phía. McNemar gộp mọi truy vấn chỉ để tham khảo.
+- `votes`: phiếu đúng là phiếu cách vị trí thật không quá bán kính cụm (dùng nhãn, chỉ để phân tích). `true votes kept` là tỉ lệ phiếu đúng còn lại sau khi lọc; `share of true votes` là tỉ lệ phiếu đúng trong các phiếu được giữ.
+'''),
+('code', HELPERS + r'''
+STAGE1, HYBRID = [r for r in ANCHORS if r.startswith(('stage 1', 'hybrid'))]
+SUM_ROW = {c: f'stage 1 + {c}' for c in CONFIGS}
+ROWS = {**ANCHORS, **{SUM_ROW[c]: place_err(P_SUM[c], X_SUM[c]) for c in CONFIGS},
+        **{f'{c} alone': place_err(nearest(ALONE[c]), ALONE[c]) for c in CONFIGS}}
+''' + cut(_RES, 'q_camp = camp[q_lab]', 'BYC = ') + r'''BYC = pd.concat([pd.DataFrame({'fold': pd.Series(FOLD).groupby(camp).first(), 'places': size, 'oracle': by_camp(ORACLE)}), R1],
+                axis=1).rename_axis('campus')
+BYC.to_csv(f'{OUT}/by_campus.csv')
+display(BYC.round(2).T)
+
+
+''' + cut(_RES, 'def campus_test', 'TESTS = ') + r'''BASE_ROW, NEED = SUM_ROW['votes'], 8  # a configuration passes when it is better on at least 8 of the 9 campuses
+CHOICE = pd.DataFrame({r: campus_test(r, BASE_ROW) for r in SUM_ROW.values() if r != BASE_ROW}).T  # step 1: the filters
+passed = CHOICE[CHOICE['better'] >= NEED]
+CHOSEN = passed['mean diff'].astype(float).idxmax() if len(passed) else BASE_ROW
+VS_H = pd.DataFrame({r: campus_test(r, HYBRID) for r in SUM_ROW.values()}).T  # step 2 is the row CHOSEN
+MORE = pd.DataFrame({f'{a} vs {b}': campus_test(a, b) for a, b in ((BASE_ROW, STAGE1), (HYBRID, STAGE1), (BASE_ROW, 'votes alone'))}).T
+TESTS = pd.concat([CHOICE.rename(lambda r: f'{r} vs {BASE_ROW}'), VS_H.rename(lambda r: f'{r} vs hybrid'), MORE])
+TESTS.to_csv(f'{OUT}/tests.csv')
+display(TESTS.round(4))
+
+SUM = pd.DataFrame({r: metrics(*v, REFS) for r, v in ROWS.items()}).T
+SUM.to_csv(f'{OUT}/summary.csv')
+display(SUM.round(4))
+
+VOTES = pd.DataFrame({c: {'votes per query': v[:, 0].mean(), 'true votes kept (%)': 100 * v[:, 1].sum() / max(v[:, 2].sum(), 1),
+                          'share of true votes (%)': 100 * v[:, 1].sum() / max(v[:, 0].sum(), 1),
+                          'queries with no true vote (%)': 100 * (v[:, 1] == 0).mean()} for c, v in N_VOTE.items()}).T
+VOTES.to_csv(f'{OUT}/votes.csv')
+display(VOTES.round(2))
+
+pd.DataFrame({'query': [os.path.relpath(p, ROOT) for p in q_paths], 'campus': q_camp, 'fold': FOLD[q_lab], 'height': q_h,
+              'true place': q_lab, 'true east (m)': pos[q_lab, 0], 'true south (m)': pos[q_lab, 1], 'candidates': n_cand, 'oracle': ORACLE,
+              **{f'{SUM_ROW[c]}: {a} (m)': X_SUM[c][:, j] for c in CONFIGS for j, a in enumerate(('east', 'south'))},
+              **{f'{SUM_ROW[c]}: psi (deg)': np.degrees(PSI[c]) for c in CONFIGS},
+              **{f'{c}: {a}': N_VOTE[c][:, j] for c in CONFIGS for j, a in enumerate(('kept', 'kept true', 'all true'))},
+              **{f'{r}: place': v[0] for r, v in ROWS.items()}, **{f'{r}: err (m)': v[1] for r, v in ROWS.items()}}
+             ).to_csv(f'{OUT}/per_query.csv', index=False)
+
+# the pre-written reading (tables at the top)
+h, n = VS_H.loc[CHOSEN], len(R1)
+print(f'STEP 1: {len(passed)} of 3 filters beat [{BASE_ROW}] on at least {NEED} campuses -> chosen: [{CHOSEN}]')
+print(f'STEP 2 (PRIMARY): [{CHOSEN}] vs the hybrid: better on {h["better"]:.0f}, worse on {h["worse"]:.0f} of {n} campuses, '
+      f'sign p = {h["sign p"]:.4f}, mean diff {h["mean diff"]:+.2f} points')
+print('->', 'on these campuses voting beats one W once both have the stage-1 score: keep this configuration, confirm it on other data'
+      if h['better'] >= NEED else 'stop tuning the votes on DenseUAV: hybrid for R@1, W+ for the position in metres and the heading')
+print(sorted(os.listdir(OUT)))
+'''),
+('markdown', r'''
+## 5. Giới hạn
+- Đây là bước chọn trên 9 campus mà giả thuyết cũng được rút ra từ đó. Con số của cấu hình thắng vì vậy lạc quan, và phải được đo lại trên dữ liệu khác trước khi vào kết luận chính.
+- Chín campus thuộc một bộ dữ liệu; các campus trong một phần dùng chung một mô hình, mỗi mô hình một seed.
+- Điểm tầng 1 được cộng với $\lambda=1$, đúng như hybrid; $\lambda$ không được chỉnh.
+- Token vi sai lấy hiệu trên lưới $14\times14$ (khoảng 5,9 m mỗi token ở H80), nên bỏ mất phần thông tin nằm trong một token.
+'''),
+]
+
+
+# ------------------------------------------------------------------ is it the votes or the token? one W with differential tokens
+_VCORE, _VEVAL, _VCKPT = (pick(VARIANTS, k)[1] for k in ('def cast_votes', 'P_SUM = {c', '_f1 = sorted'))
+
+ONEW = [
+('markdown', r'''
+# Bỏ phiếu hay token vi sai? Một $W$ tại tâm ảnh với token vi sai, trên 9 campus (Kaggle GPU T4 ×2)
+
+**Câu hỏi.** Ở `wplus_variants_denseuav` (22/12/2026), tầng 1 + phiếu vi sai hai chiều hơn hybrid ở 9/9 campus (R@1 gộp $92{,}36$ so với $88{,}27$). Phép so đó đổi hai thứ cùng lúc: cách ghép (bỏ phiếu thay cho một $W$ tại tâm ảnh) và token (vi sai thay cho thô). Notebook này cho **một $W$ tại tâm ảnh cũng dùng token vi sai**, rồi so lại. Khi cùng token, bỏ phiếu còn hơn không?
+
+**Các dòng một $W$, đều cộng điểm tầng 1 với $\lambda=1$ như hybrid:**
+
+| Tên | Token | Ô của $W$ |
+|---|---|---|
+| hybrid | thô | $4\times8$, hướng bước 45° (như cũ) |
+| `one W 4x8, diff` | vi sai | $4\times8$, hướng bước 45° |
+| `one W 4x16, diff` | vi sai | $4\times16$, hướng bước 22,5° |
+| `one W 4x16, raw` | thô | $4\times16$, chỉ để mô tả |
+
+Dòng $4\times16$ có mặt vì bỏ phiếu thử hướng theo bước 22,5°. Token vi sai phải xoay theo hướng, nên bước 45° có thể làm một $W$ thiệt. Có cả hai dòng thì đối chứng không bị yếu vì lý do đó. Cặp hiệu được xoay theo hướng đang thử, đúng như ở phiếu.
+
+**Các dòng phiếu không tính lại:** chúng được đọc từ `per_query.csv` của lần chạy `wplus_variants_denseuav`, cùng truy vấn và cùng 4 checkpoint. Notebook tính lại tầng 1 và hybrid, và dừng nếu chúng không trùng với file đó ở ít nhất 99% truy vấn.
+
+**Cách đọc, viết trước khi chạy.** Đơn vị là campus, "đạt" là hơn ở ít nhất 8/9 campus. Kết quả chính: cấu hình phiếu đã chọn (`votes, diff, mutual`) so với **từng** dòng một $W$ vi sai.
+
+| `votes, diff, mutual` | Được nói gì |
+|---|---|
+| đạt so với **cả hai** dòng một $W$ vi sai | Trên 9 campus này, khi cùng token, bỏ phiếu vẫn hơn một $W$. Vẫn cần xác nhận trên dữ liệu khác. |
+| không đạt với ít nhất một dòng | Không được nói bỏ phiếu hơn một $W$ về R@1. Phần tăng so với hybrid phải ghi là nhờ token vi sai, hoặc nhờ cả hai mà chưa tách được. $W^+$ vẫn cho toạ độ và hướng bay. |
+
+**Kết quả phụ:** một $W$ vi sai so với hybrid, cùng ngưỡng. Đạt thì token vi sai giúp cả khi không bỏ phiếu. Bảng `split` tách mức tăng thành phần của token và phần của bỏ phiếu.
+
+**Giới hạn biết trước:** cấu hình phiếu được chọn trong bốn cấu hình trên chính 9 campus này, còn một $W$ thì không được chọn gì, nên phép so hơi thiên về bỏ phiếu. Đây vẫn không phải bước xác nhận. Notebook không chạm vào tập test.
+
+**Settings:** Accelerator `GPU T4 x2`, Internet `On`. Input, **bắt buộc cả ba**:
+- dataset `netvoych1k/denseuav`;
+- output của lần chạy `wplus_campus_denseuav` (có 4 thư mục `fit_*`);
+- output của lần chạy `wplus_variants_denseuav` (có `wplus_variants/per_query.csv`).
+
+*Save & Run All*. Không huấn luyện. Ước tính 20–35 phút, chưa đo: `wplus_variants_denseuav` mất 34 phút cho đọc ảnh và 4 phần, kể cả phần bỏ phiếu mà notebook này không chạy.
+
+**Output** trong `/kaggle/working/onew_diff/`: `tests.csv`, `by_campus.csv`, `split.csv` (chia campus), `gain_split.csv`, `summary.csv`, `per_query.csv`.
+'''),
+('code', sub(pick(CAMPUS, 'def run2')[1], 'wplus_campus', 'onew_diff')),
+('markdown', r'''
+## 1. Một $W$ tại tâm ảnh và tự kiểm
+`diff_tokens` chép nguyên từ `wplus_variants_denseuav.ipynb`. Tự kiểm trên thế giới tổng hợp: token vi sai có xoay phải tìm được vị trí đúng, không xoay phải kém hẳn.
+'''),
+('code', COMMON + '\n\n' + cut(_VCORE, 'def diff_tokens', 'def rot_match_diff') + r'''CENTRE = torch.tensor([[G / 2, G / 2]])
+K48 = disc_kernels(CENTRE, G / 2, 4, 8, 'decay')[0].view(4, 8, -1)  # densev4's one W at the centre
+K416 = disc_kernels(CENTRE, G / 2, 4, 16, 'decay')[0].view(4, 16, -1)
+ONE_W = {'4x8, raw': (K48, False), '4x8, diff': (K48, True), '4x16, raw': (K416, False), '4x16, diff': (K416, True)}
+
+
+@torch.no_grad()
+def one_w(Tq, Tg, K, diff, steer=True):
+    """(query, image) similarity of one W at the image centre, K (rings, sectors, G*G): the max over cyclic sector shifts
+    of the mean cell cosine. diff: differential tokens, whose (column, row) pair in the drone image is turned by the
+    heading of every shift, psi = -s * sector, before it is scored (as rot_match_diff of the votes)."""
+    (n_r, n_t), f = K.shape[:2], diff_tokens if diff else (lambda T: T)
+    dq, dg = (torch.cat([F.normalize(torch.einsum('bpc,rsp->brsc', f(T[i:i + 256].to(DEV).float()), K), dim=-1).half()
+                         for i in range(0, len(T), 256)]) for T in (Tq, Tg))
+    best = None
+    for s in range(n_t):
+        q, g = dq, dg.roll(s, 2).flatten(1)
+        if diff and steer:
+            (a, b), psi = dq.float().chunk(2, -1), -2 * math.pi * s / n_t
+            q = torch.cat([math.cos(psi) * a - math.sin(psi) * b, math.sin(psi) * a + math.cos(psi) * b], -1).half()
+        c = torch.cat([(x @ g.T).float() for x in q.flatten(1).split(256)]) / (n_r * n_t)
+        best = c if best is None else torch.maximum(best, c)
+    return best
+
+
+def selfcheck_onew(n=24):
+    ppos, maps, view, _ = synthetic_world()
+    hit = dict.fromkeys([*ONE_W, '4x8, diff, not turned', '4x16, diff, not turned'], 0)
+    for i, psi, cand in synthetic_queries(ppos, n):
+        tq = view(ppos[i], psi, 80 / G)[None]
+        for c in hit:
+            K, diff = ONE_W[c.replace(', not turned', '')]
+            hit[c] += int(cand[one_w(tq, maps[cand], K, diff, 'not turned' not in c)[0].argmax()]) == i
+    print(f'selfcheck_onew, places found of {n}: {hit}')
+    for c in ('4x8, diff', '4x16, diff'):
+        assert hit[c] >= 0.8 * n and hit[f'{c}, not turned'] <= 0.7 * hit[c], 'wrong heading: check the sign of psi in one_w'
+
+
+selfcheck_onew()
+'''),
+('markdown', r'''
+## 2. Dữ liệu, các phần, 4 checkpoint và kết quả phiếu của lần trước
+Cách chia và các checkpoint giống `wplus_variants_denseuav.ipynb`. Thiếu một trong ba input thì notebook dừng ở ô này.
+'''),
+('code', _VCKPT + r'''
+_old = sorted(glob.glob(f'{INPUT}/**/wplus_variants/per_query.csv', recursive=True))
+assert _old, 'attach the output of wplus_variants_denseuav (Add Input > Notebooks): its wplus_variants/per_query.csv is needed'
+OLD = pd.read_csv(_old[0])
+assert OLD['query'].str.replace('\\', '/').tolist() == [os.path.relpath(p, ROOT).replace('\\', '/') for p in q_paths], 'other queries'
+print('votes from', _old[0])
+'''),
+('markdown', r'''
+## 3. Tầng 1 và các dòng một $W$ trên từng phần
+Tầng 1, tập ứng viên và cách cộng điểm chép nguyên từ `wplus_campus_denseuav.ipynb`.
+'''),
+('code', sub(cut(_EVAL, _EVAL[:20], 'p_flip, p1, p_single'), "K48 = disc_kernels(torch.tensor([[G / 2, G / 2]]), G / 2, 4, 8, 'decay')[0].view(4, 8, -1)  # densev4's one W at the centre\n", '')
+ + r'''p_flip, p1, p_single, n_cand = np.zeros((4, Q), int)  # chosen place of every row, candidates
+ORACLE = np.zeros(Q, bool)
+P_ONE = {c: np.zeros(Q, int) for c in ONE_W}  # place chosen by z(stage 1) + z(one W)
+
+
+''' + cut(_EVAL, 'def evaluate', '    # hybrid: one W') + r'''    # one W at the image centre against every image of every place that is a candidate of some query
+    gi = np.flatnonzero(cand.any(0)[g_lab])
+    Tq, Tg = run2(tokens, XQC[rows], 64), run2(tokens, XG[gi], 64)
+    S_W = {}
+    for c, (K, diff) in ONE_W.items():
+        S = np.full((n, len(g_lab)), -np.inf, np.float32)
+        S[:, gi] = one_w(Tq, Tg, K, diff).cpu().numpy()
+        S_W[c] = S.reshape(n, -1, NG).max(2)
+        torch.cuda.empty_cache()
+
+''' + cut(_EVAL, '    CI = np.argsort', '    p_single[rows], p_hybrid[rows]') + r'''    p_single[rows] = top(zc(S_W['4x8, raw']))
+    for c in ONE_W:
+        P_ONE[c][rows] = top(zc(S1) + zc(S_W[c]))
+    ok = lambda p: 100 * (p[rows] == q_lab[rows]).mean()
+    print(f'fold {k}: {n} queries, R@1 stage 1 {ok(p1):.2f}, stage 1 + one W: '
+          + ', '.join(f'[{c}] {ok(P_ONE[c]):.2f}' for c in ONE_W) + f'; {time.time() - t:.0f} s', flush=True)
+
+
+for k in range(len(RUNS)):
+    evaluate(k)
+p_hybrid = P_ONE['4x8, raw']
+AGREE = {r: 100 * (OLD[f'{r}: place'].to_numpy() == p).mean() for r, p in (
+    ('stage 1: ViT-B D4 + DBA', p1), ('hybrid: stage 1 + one W, fixed (densev4)', p_hybrid))}
+print('same place as in the voting run (% of queries):', {r: round(v, 2) for r, v in AGREE.items()})
+assert min(AGREE.values()) >= 99, 'the voting run is not reproduced: its rows cannot be paired with these'
+'''),
+('markdown', r'''
+## 4. Kết quả
+- `by_campus`: R@1 từng campus, mọi dòng đều cộng điểm tầng 1 (trừ `stage 1`). Các dòng `votes` lấy từ lần chạy trước.
+- `tests`: `better / worse` đếm campus, `sign p` là kiểm định dấu hai phía. McNemar gộp mọi truy vấn chỉ để tham khảo.
+- `gain_split`: R@1 trung bình không trọng số trên campus của bốn tổ hợp {một $W$, phiếu} $\times$ {token thô, token vi sai}, và mức tăng khi đổi từng thứ.
+'''),
+('code', HELPERS + r'''
+STAGE1, HYBRID = [r for r in ANCHORS if r.startswith(('stage 1', 'hybrid'))]
+ONE_ROW = {c: f'stage 1 + one W {c}' for c in ONE_W if c != '4x8, raw'}  # 4x8, raw is the hybrid
+VOTE_ROWS = [f'stage 1 + {c}' for c in ('votes', 'votes, mutual', 'votes, diff', 'votes, diff, mutual')]
+ROWS = {STAGE1: ANCHORS[STAGE1], HYBRID: ANCHORS[HYBRID],
+        **{r: place_err(P_ONE[c], pos[P_ONE[c]]) for c, r in ONE_ROW.items()},
+        **{r: (OLD[f'{r}: place'].to_numpy(), OLD[f'{r}: err (m)'].to_numpy()) for r in VOTE_ROWS}}
+''' + cut(_RES, 'q_camp = camp[q_lab]', 'BYC = ') + r'''BYC = pd.concat([pd.DataFrame({'fold': pd.Series(FOLD).groupby(camp).first(), 'places': size, 'oracle': by_camp(ORACLE)}), R1],
+                axis=1).rename_axis('campus')
+BYC.to_csv(f'{OUT}/by_campus.csv')
+display(BYC.round(2).T)
+
+
+''' + cut(_RES, 'def campus_test', 'TESTS = ') + r'''CHOSEN, NEED = VOTE_ROWS[-1], 8  # the vote configuration chosen in the previous run; better on at least 8 of the 9 campuses
+CONTROLS = [ONE_ROW['4x8, diff'], ONE_ROW['4x16, diff']]
+TESTS = pd.DataFrame({f'{a} vs {b}': campus_test(a, b) for a, b in (
+    *((CHOSEN, c) for c in CONTROLS),  # primary: both must pass
+    *((c, HYBRID) for c in CONTROLS),  # secondary: do differential tokens help one W too
+    *((VOTE_ROWS[2], c) for c in CONTROLS),  # same token, no mutual filter
+    (ONE_ROW['4x16, raw'], HYBRID), (CHOSEN, HYBRID))}).T
+TESTS.to_csv(f'{OUT}/tests.csv')
+display(TESTS.round(4))
+
+M = R1.mean()  # unweighted mean over campuses
+SPLIT = pd.DataFrame({t: {'one W': M[o], 'votes': M[v], 'gain from voting': M[v] - M[o]} for t, o, v in (
+    ('raw tokens', HYBRID, VOTE_ROWS[0]), ('differential tokens, one W 4x8', CONTROLS[0], VOTE_ROWS[2]),
+    ('differential tokens, one W 4x16', CONTROLS[1], VOTE_ROWS[2]))}).T
+SPLIT['gain from the token, one W'] = SPLIT['one W'] - SPLIT['one W'].iloc[0]
+SPLIT['gain from the token, votes'] = SPLIT['votes'] - SPLIT['votes'].iloc[0]
+SPLIT.to_csv(f'{OUT}/gain_split.csv')
+display(SPLIT.round(2))
+
+SUM = pd.DataFrame({r: metrics(*v, REFS) for r, v in ROWS.items()}).T
+SUM.to_csv(f'{OUT}/summary.csv')
+display(SUM.round(4))
+
+pd.DataFrame({'query': [os.path.relpath(p, ROOT) for p in q_paths], 'campus': q_camp, 'fold': FOLD[q_lab], 'height': q_h,
+              'true place': q_lab, 'candidates': n_cand, 'oracle': ORACLE,
+              **{f'{r}: place': v[0] for r, v in ROWS.items()}, **{f'{r}: err (m)': v[1] for r, v in ROWS.items()}}
+             ).to_csv(f'{OUT}/per_query.csv', index=False)
+
+# the pre-written reading (table at the top)
+n, up = len(R1), [int(TESTS.loc[f'{CHOSEN} vs {c}', 'better']) for c in CONTROLS]
+for c, u in zip(CONTROLS, up):
+    t = TESTS.loc[f'{CHOSEN} vs {c}']
+    print(f'PRIMARY: [{CHOSEN}] vs [{c}]: better on {u}, worse on {t["worse"]:.0f} of {n} campuses, sign p = {t["sign p"]:.4f}, '
+          f'mean diff {t["mean diff"]:+.2f} points')
+print('->', 'with the same token, voting still beats one W on these campuses; confirm it on other data' if min(up) >= NEED else
+      'do not claim that voting beats one W for R@1: the gain over the hybrid is not separated from the token')
+up = [int(TESTS.loc[f'{c} vs {HYBRID}', 'better']) for c in CONTROLS]
+print(f'SECONDARY: one W with differential tokens beats the hybrid on {up[0]} (4x8) and {up[1]} (4x16) of {n} campuses')
+print(sorted(os.listdir(OUT)))
+'''),
+('markdown', r'''
+## 5. Giới hạn
+- Cấu hình phiếu được chọn trên chính 9 campus này, một $W$ thì không, nên phép so hơi thiên về bỏ phiếu. Kết quả dương vẫn phải xác nhận trên dữ liệu khác.
+- Một $W$ được so với ảnh vệ tinh ở cả ba tỉ lệ và hai năm, lấy điểm cao nhất, đúng như hybrid cũ. Phiếu chỉ dùng ô vệ tinh đúng độ cao bay, trung bình hai năm. Phép so này giữ nguyên hai phương pháp và chỉ đổi token.
+- Chín campus thuộc một bộ dữ liệu; các campus trong một phần dùng chung một mô hình, mỗi mô hình một seed.
+'''),
+]
+
+
+# ------------------------------------------------------------------ differential tokens once on the test set, frozen
+DIFFTEST = [
+('markdown', r'''
+# Token vi sai trên tập test, chấm một lần với cấu hình cố định (Kaggle GPU T4 ×2)
+
+**Câu hỏi.** Trên 9 campus của tập train (22/12/2026), thay token bằng token vi sai làm R@1 tăng ở cả 9 campus, dù dùng một $W$ tại tâm ảnh ($88{,}27 \to 90{,}99$) hay bỏ phiếu ($92{,}36$). Token này được chọn trên chính 9 campus đó. Nó còn giúp ở nơi chưa từng dùng để chọn nó không? Bốn khu vực test là nơi như vậy: token vi sai chưa từng được đo ở đây.
+
+**Hai cấu hình, cố định trước, không tham số nào được chỉnh trong notebook này:**
+
+| Ký hiệu | Cấu hình | Điểm của ứng viên |
+|---|---|---|
+| **A** | một $W$ tại tâm ảnh, $4\times8$, token vi sai có xoay theo hướng | $z(s_1)+z(s_W)$ |
+| **B** | phiếu vi sai + hai chiều, `K_CAM` $=1{,}0$ | $z(s_1)+z(\text{phiếu})$ |
+
+A chỉ khác hybrid ở token. Lấy lưới $4\times8$ vì nó giống hybrid; $4\times16$ không được chạy ở đây.
+
+**Mốc:** hybrid (tầng 1 + một $W$ token thô), $94{,}17\%$ trong các lần chạy trước. Tầng 1, `vote` và `vote + dense` của $W^+$ gốc được tính lại để kiểm tra: phải ra $90{,}26$, $95{,}24$ và $95{,}50$. Lệch quá $0{,}2$ điểm thì notebook **dừng trước khi tính A và B**.
+
+**Kiểm định chính, viết trước khi chạy.** Tập test chỉ có 4 khu vực nên không đếm theo khu vực được: 4/4 cũng chỉ cho $p=0{,}125$. Các truy vấn gần nhau lại không độc lập, nên McNemar trên từng truy vấn quá lạc quan. Vì vậy đơn vị là **ô đất $100\times100$ m** (tối đa khoảng 25 vị trí, 75 truy vấn mỗi ô): cộng số truy vấn được trừ số truy vấn mất trong mỗi ô, rồi đổi dấu ngẫu nhiên từng ô 100 000 lần. Có hai phép so chính nên mỗi phép cần $p<0{,}025$ và hiệu dương.
+
+| A so với hybrid | B so với hybrid | Được nói gì |
+|---|---|---|
+| đạt | đạt | Token vi sai được xác nhận trên 4 khu vực test, có hay không có bỏ phiếu. |
+| đạt | không | Token vi sai được xác nhận với một $W$. Không dùng B. |
+| không | đạt | Chỉ xác nhận cả gói B. Không được nói token vi sai tự nó giúp. |
+| không | không | Không xác nhận được. Ghi kết quả âm; giữ cấu hình cũ. |
+
+**B so với A** chỉ để mô tả. Dù kết quả thế nào cũng không đổi kết luận từ 9 campus rằng bỏ phiếu chưa hơn một $W$ một cách ổn định.
+
+**Khoảng còn lại hẹp:** oracle của tầng 1 là $97{,}21\%$, nên trên hybrid chỉ còn khoảng 3 điểm. Kiểm định cũng không nhạy với mức tăng nhỏ: trên dữ liệu mô phỏng (giả định mỗi ô đất dao động chung $\pm3$ điểm), nó báo nhầm $2{,}7\%$ khi không có khác biệt thật (McNemar: $17\%$), và chỉ phát hiện mức tăng thật 1 / 1,5 / 2 điểm trong $26\%$ / $54\%$ / $85\%$ số lần. Vì vậy không đạt **không** chứng tỏ token vi sai vô ích.
+
+**Chỉ chạy một lần.** Kết quả nào cũng được báo cáo. Không sửa cấu hình rồi chạy lại trên tập test.
+
+**Settings:** Accelerator `GPU T4 x2`, Internet `On`. Input, **bắt buộc cả hai**:
+- dataset `netvoych1k/denseuav`;
+- model `mutilationnqk/vitb-global` (`net_119.pth` và `opts.yaml`). Chỉ gắn đúng một checkpoint: đừng gắn output của `wplus_campus_denseuav`.
+
+*Save & Run All*. Không huấn luyện. Ước tính 20–35 phút, chưa đo.
+
+**Output** trong `/kaggle/working/diff_test/`: `tests.csv`, `by_area.csv`, `summary.csv`, `per_query.csv`.
+'''),
+('code', SETUP.replace('@OUT@', 'diff_test')),
+('markdown', r'''
+## 1. $W^+$ gốc, phiếu vi sai, một $W$ vi sai và tự kiểm
+Ba ô chép nguyên từ `wplus_denseuav.ipynb`, `wplus_variants_denseuav.ipynb` và `onew_diff_denseuav.ipynb`. Tự kiểm chạy trên thế giới tổng hợp, không cần dữ liệu.
+'''),
+('code', WPLUS_CORE),
+('code', _VCORE),
+('code', cut(pick(ONEW, 'def one_w')[1], 'CENTRE = ')),
+('markdown', DATA_MD),
+('code', DATA),
+('markdown', STAGE1_MD),
+('code', sub(STAGE1, 'del Tg\n', '')),  # the one W with differential tokens still needs the tile tokens
+('markdown', r'''
+## 4. Kiểm tra mốc: $W^+$ gốc phải ra số cũ
+`localize_one` với `K_CAM` $=1{,}0$. Sai mốc thì dừng ở đây, chưa tính gì về token vi sai.
+'''),
+('code', r'''
+K_CAM = 1.0  # frozen: the label-free pick of wplus_denseuav.ipynb
+QK = {h: query_kernels(R_TOK * SAT_SIDE[h] / (K_CAM * h)) for h in HEIGHTS}
+POS = torch.from_numpy(pos).float().to(DEV)
+FAKE = 'DENSEUAV_ROOT' in os.environ  # dry run on fake data: no reference numbers
+
+
+def query_args(i):
+    """(candidate places, arguments of localize_one and vote_configs) of query i."""
+    pl, h = np.flatnonzero(cand[i]), int(q_h[i])
+    maps = TM[row_of[pl * len(HEIGHTS) + q_hi[i]]].to(DEV)
+    return pl, (Tq[i].to(DEV), maps, POS[torch.from_numpy(pl).to(DEV)], K_CAM * h / G, SAT_SIDE[h] / G, *QK[h])
+
+
+OLD_W = {'vote': np.zeros((Q, 2)), 'vote_dense': np.zeros((Q, 2))}
+t = time.time()
+for i in range(Q):
+    r = localize_one(*query_args(i)[1])
+    for f in OLD_W:
+        OLD_W[f][i] = r[f].cpu().numpy()
+print(f'original W+: {time.time() - t:.0f} s')
+''' + HELPERS + r'''
+STAGE1, HYBRID = [r for r in ANCHORS if r.startswith(('stage 1', 'hybrid'))]
+VOTE, VOTE_DENSE = 'F1 W+: vote', 'F1 W+: vote + dense'
+ROWS = {STAGE1: ANCHORS[STAGE1], HYBRID: ANCHORS[HYBRID], VOTE: place_err(nearest(OLD_W['vote']), OLD_W['vote']),
+        VOTE_DENSE: place_err(nearest(OLD_W['vote_dense']), OLD_W['vote_dense'])}
+KNOWN = {STAGE1: 90.26, HYBRID: 94.17, VOTE: 95.24, VOTE_DENSE: 95.50}  # R@1 of the finished runs
+for r, v in KNOWN.items():
+    now = 100 * (ROWS[r][0] == q_lab).mean()
+    print(f'{r}: R@1 {now:.2f} (earlier runs {v})')
+    assert FAKE or abs(now - v) <= 0.2, 'an old row is not reproduced: check the inputs; nothing new was computed'
+'''),
+('markdown', r'''
+## 5. Hai cấu hình cố định
+'''),
+('code', r'''
+t = time.time()
+S_ONE = {}
+for c in ('4x8, raw', '4x8, diff'):
+    S = np.full((Q, len(g_lab)), -np.inf, np.float32)
+    S[:, gi] = one_w(Tq, Tg, *ONE_W[c]).cpu().numpy()
+    S_ONE[c] = S.reshape(Q, -1, NG).max(2)
+    torch.cuda.empty_cache()
+del Tg, S
+same = 100 * (top(Z1 + zc(S_ONE['4x8, raw'])) == p_hybrid).mean()
+print(f'raw tokens in one_w give the place of the hybrid on {same:.2f} % of queries')
+assert same >= 99.5, 'one_w is not the W of the hybrid'
+p_a = top(Z1 + zc(S_ONE['4x8, diff']))
+
+CONFIGS = {'votes, diff, mutual': CONFIGS['votes, diff, mutual']}  # the other vote configurations are not run on the test set
+S_V = np.full((Q, len(names)), -np.inf, np.float32)
+X_V = np.zeros((Q, len(names), 3), np.float32)  # position and heading of every candidate
+for i in range(Q):
+    pl, args = query_args(i)
+    s, X, ang = place_votes(*vote_configs(*args)['votes, diff, mutual'], POS, torch.from_numpy(pl).to(DEV))
+    S_V[i, pl], X_V[i, pl] = s.cpu().numpy(), torch.cat([X, ang[:, None]], 1).cpu().numpy()
+p_b = top(Z1 + zc(S_V))
+x_b = X_V[np.arange(Q), p_b]
+A, B = 'A: stage 1 + one W 4x8, diff', 'B: stage 1 + votes, diff, mutual'
+ROWS.update({A: place_err(p_a, pos[p_a]), B: place_err(p_b, x_b[:, :2])})
+print(f'A and B: {time.time() - t:.0f} s')
+'''),
+('markdown', r'''
+## 6. Kết quả
+- `tests`: `block p` là kiểm định đổi dấu theo ô đất 100 m, `CI` là khoảng tin cậy 95 % của hiệu R@1 (điểm) khi lấy mẫu lại các ô đất. McNemar trên từng truy vấn chỉ để tham khảo. Hai dòng đầu là kết quả chính.
+- `by_area`: R@1 ở 4 khu vực test.
+- Các dòng chọn ô (tầng 1, hybrid, A) có sai số 0 m khi đúng ô, vì truy vấn được chụp tại đúng GPS của ô. Đừng so cột `err <= 5 m` của chúng với các dòng có toạ độ liên tục.
+'''),
+('code', r'''
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial import cKDTree
+
+BLOCK_M, N_DRAW, ALPHA = 100.0, 100_000, 0.025  # fixed in advance; ALPHA = 0.05 / two primary comparisons
+BLOCK = np.unique(np.floor(pos[q_lab] / BLOCK_M), axis=0, return_inverse=True)[1].ravel()
+
+
+def block_test(new, ref, seed=0):
+    """R@1 of row new against row ref: sign-flip test and bootstrap interval over ground blocks, exact McNemar for reference."""
+    a, b = ROWS[new][0] == q_lab, ROWS[ref][0] == q_lab
+    net, n = np.bincount(BLOCK, a.astype(float) - b), np.bincount(BLOCK)
+    rng = np.random.default_rng(seed)
+    flips = rng.choice([-1.0, 1.0], (N_DRAW, len(net))) @ net
+    w = rng.multinomial(len(net), np.full(len(net), 1 / len(net)), N_DRAW)
+    lo, hi = np.percentile(100 * (w @ net) / (w @ n), [2.5, 97.5])
+    lost, gained, p = mcnemar(a, b)
+    return {'diff': 100 * net.sum() / Q, 'CI low': lo, 'CI high': hi, 'block p': (1 + (abs(flips) >= abs(net.sum()) - 1e-9).sum()) / (N_DRAW + 1),
+            'blocks better': int((net > 0).sum()), 'blocks worse': int((net < 0).sum()), 'blocks': len(net),
+            'lost': lost, 'gained': gained, 'McNemar p': p}
+
+
+TESTS = pd.DataFrame({f'{a} vs {b}': block_test(a, b) for a, b in (
+    (A, HYBRID), (B, HYBRID),  # primary
+    (B, A), (A, VOTE_DENSE), (B, VOTE_DENSE), (A, STAGE1), (B, STAGE1))}).T  # description
+TESTS.to_csv(f'{OUT}/tests.csv')
+display(TESTS.round(5))
+
+pairs = cKDTree(xy).query_pairs(200.0, output_type='ndarray')  # areas as in the report: places linked within 200 m
+area = connected_components(coo_matrix((np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])), shape=(len(xy),) * 2), directed=False)[1][q_lab]
+BYA = pd.DataFrame({'queries': pd.Series(area).value_counts(sort=False),
+                    'oracle': 100 * pd.Series(cand[np.arange(Q), q_lab]).groupby(area).mean(),
+                    **{r: 100 * pd.Series(v[0] == q_lab).groupby(area).mean() for r, v in ROWS.items()}}).rename_axis('area')
+BYA.to_csv(f'{OUT}/by_area.csv')
+display(BYA.round(2).T)
+
+SUM = pd.DataFrame({r: metrics(*v, REFS) for r, v in ROWS.items()}).T
+SUM.to_csv(f'{OUT}/summary.csv')
+display(SUM.round(4))
+
+pd.DataFrame({'query': [os.path.relpath(p, ROOT) for p in q_paths], 'height': q_h, 'area': area, 'block': BLOCK, 'true place': q_lab,
+              'true east (m)': pos[q_lab, 0], 'true south (m)': pos[q_lab, 1], 'candidates': cand.sum(1), 'oracle': cand[np.arange(Q), q_lab],
+              f'{B}: east (m)': x_b[:, 0], f'{B}: south (m)': x_b[:, 1], f'{B}: psi (deg)': np.degrees(x_b[:, 2]),
+              **{f'{r}: place': v[0] for r, v in ROWS.items()}, **{f'{r}: err (m)': v[1] for r, v in ROWS.items()}}
+             ).to_csv(f'{OUT}/per_query.csv', index=False)
+
+# the pre-written reading (table at the top)
+PASS = {}
+for k, r in (('A', A), ('B', B)):
+    w = TESTS.loc[f'{r} vs {HYBRID}']
+    PASS[k] = bool(w['diff'] > 0 and w['block p'] < ALPHA)
+    print(f'PRIMARY {r} vs the hybrid: {w["diff"]:+.2f} points (95% CI {w["CI low"]:+.2f} to {w["CI high"]:+.2f}), '
+          f'block p = {w["block p"]:.5f} -> {"passed" if PASS[k] else "not passed"}')
+print('->', {(True, True): 'differential tokens are confirmed on the 4 test areas, with and without voting',
+             (True, False): 'differential tokens are confirmed with one W; do not use B',
+             (False, True): 'only the whole of B is confirmed; do not say that the token alone helps',
+             (False, False): 'not confirmed: report the negative result and keep the old configuration'}[PASS['A'], PASS['B']])
+print(sorted(os.listdir(OUT)))
+'''),
+('markdown', r'''
+## 7. Giới hạn
+- Kết quả này chỉ xác nhận hoặc không xác nhận **token vi sai**. Hybrid và $W^+$ gốc được phát triển trên chính tập test này, nên R@1 tuyệt đối của mọi dòng vẫn có thể lạc quan.
+- Bốn khu vực test thuộc cùng bộ dữ liệu với 9 campus. Đây chưa phải bằng chứng cho dữ liệu khác.
+- Ô đất cạnh nhau trong cùng khu vực vẫn có thể phụ thuộc nhau, nên `block p` vẫn hơi lạc quan, ít hơn McNemar. Một checkpoint, một seed.
+'''),
+]
+
+
 def write(cells, name):
     nb = {'cells': [{'cell_type': t, 'metadata': {}, 'source': s.strip('\n').splitlines(keepends=True),
                      **({'outputs': [], 'execution_count': None} if t == 'code' else {})} for t, s in cells],
@@ -2776,3 +4907,9 @@ write(VISLOC_KNOWN, 'wplus_visloc_known.ipynb')
 write(VISLOC_GATE, 'gate_visloc.ipynb')
 write(VISLOC_DINO, 'dino_visloc.ipynb')
 write(VISLOC_GATE_DINO, 'gate_dino_visloc.ipynb')
+write(HSD, 'hsd_denseuav.ipynb')
+write(TANG1, 'tang1_val_denseuav.ipynb')
+write(CAMPUS, 'wplus_campus_denseuav.ipynb')
+write(VARIANTS, 'wplus_variants_denseuav.ipynb')
+write(ONEW, 'onew_diff_denseuav.ipynb')
+write(DIFFTEST, 'diff_test_denseuav.ipynb')

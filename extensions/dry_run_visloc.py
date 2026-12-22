@@ -108,6 +108,11 @@ if 'CERT' in g:  # gate_visloc.ipynb: every fake frame is textured, W+ beats the
     assert GT.loc['always W+', 'right choice %'] >= 90 and GT.loc['oracle (labels; upper bound)', 'right choice %'] == 100, GT
     print(f"gate: margin > own eps on {C['margin > own eps']} of {C['answered frames']} frames, certificate gate open on "
           f"{C['certificate gate open (eps_max)']}")
+if 'e_dense' in R:  # gate notebooks: the saved positions give the errors back
+    A = R[R.answered]
+    top = np.array([json.loads(h)[0][:2] for h in A.hyps])
+    assert np.allclose(np.hypot(A.e_dense - A.e, A.s_dense - A.s), A['err vote_dense'], atol=0.01)
+    assert np.allclose(np.hypot(*(top - A[['e', 's']].to_numpy()).T), A['err vote'], atol=0.01)
 if 'TESTS' in g:  # gate_dino_visloc.ipynb: with the gate notebook's dry run in the same workdir the stubs are equal
     T = g['TESTS']
     print(T.round(3).to_string())
